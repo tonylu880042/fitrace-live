@@ -14,6 +14,15 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import kotlin.math.min
 
+/** 同場有人被按讚（伺服器廣播給全房）。 */
+data class LikeEvent(
+    val fromRunnerId: String,
+    val fromName: String,
+    val toRunnerId: String,
+    /** 被讚者累計的讚數 */
+    val likes: Int,
+)
+
 data class RunnerJoinedEvent(
     val roomId: String,
     val runnerId: String,
@@ -52,6 +61,7 @@ class RaceClient(
         fun onRaceScheduled(startAtServerTime: Long, raceDistanceM: Double, cutoffAtServerTime: Long?)
         fun onLeaderboard(entries: List<Entry>)
         fun onRunnerJoined(event: RunnerJoinedEvent)
+        fun onLike(event: LikeEvent)
         /** 報名被拒，error 碼：REGISTRATION_CLOSED、ROOM_FULL、RUNNER_ID_IN_USE、ROOM_NOT_FOUND */
         fun onJoinRejected(reason: String)
         fun onRaceClosed(reason: String)
@@ -75,6 +85,8 @@ class RaceClient(
         val progressPercent: Double = 0.0,
         val finishTimeMs: Long? = null,
         val lane: Int? = null,
+        /** 這場比賽中收到的讚數 */
+        val likes: Int = 0,
     )
 
     private val main = Handler(Looper.getMainLooper())
@@ -117,6 +129,10 @@ class RaceClient(
         ws?.close(1000, null)
         ws = null
     }
+
+    /** 給同場的另一位選手按讚；能不能按、多久能再按由伺服器把關。沒連線、送不出去就回傳 false。 */
+    fun sendLike(toRunnerId: String): Boolean =
+        ws?.send(JSONObject().put("type", "LIKE").put("toRunnerId", toRunnerId).toString()) == true
 
     /** 2~3Hz 組包上報（§2.2-4）。 */
     fun sendTelemetry(
@@ -208,6 +224,15 @@ class RaceClient(
                     val entries = parseRankings(msg)
                     post { listener.onLeaderboard(entries) }
                 }
+                "LIKE" -> {
+                    val event = LikeEvent(
+                        fromRunnerId = msg.optString("fromRunnerId", ""),
+                        fromName = msg.optString("fromName", ""),
+                        toRunnerId = msg.optString("toRunnerId", ""),
+                        likes = msg.optInt("likes", 0),
+                    )
+                    post { listener.onLike(event) }
+                }
                 "RUNNER_JOINED" -> {
                     val event = RunnerJoinedEvent(
                         roomId = msg.optString("roomId", roomId),
@@ -286,6 +311,7 @@ class RaceClient(
                 progressPercent = if (o.has("progressPercent")) o.getDouble("progressPercent") else 0.0,
                 finishTimeMs = if (o.has("finishTimeMs") && !o.isNull("finishTimeMs")) o.getLong("finishTimeMs") else null,
                 lane = if (o.has("lane") && !o.isNull("lane")) o.getInt("lane") else null,
+                likes = o.optInt("likes", 0),
             )
         }
     }

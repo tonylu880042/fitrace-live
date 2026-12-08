@@ -152,6 +152,16 @@ const val NICKNAME_MAX = 16
  * 暱稱即身分：成績以選手 ID 記錄，而選手 ID 就是正規化後的暱稱
  * （去頭尾空白、連續空白併成一個、不分大小寫），同一個人每次輸入才會對到同一筆紀錄。
  */
+/**
+ * 介面文字一律取自 strings.xml：預設英文，`values-b+zh+Hant` 為繁體中文，跟隨裝置（或 App）語言。
+ * 用全域 Resources 而不是 stringResource()，組合函式以外（ViewModel、一般函式）也能用同一個寫法；
+ * 語言切換時 Activity 會重建，這裡跟著換新。
+ */
+private lateinit var uiResources: android.content.res.Resources
+
+fun str(@androidx.annotation.StringRes id: Int, vararg args: Any?): String =
+    if (args.isEmpty()) uiResources.getString(id) else uiResources.getString(id, *args)
+
 fun runnerIdOf(nickname: String): String = nickname.trim().replace(Regex("\\s+"), " ").lowercase()
 
 data class RunnerJoinedAlert(
@@ -159,6 +169,19 @@ data class RunnerJoinedAlert(
     val shownAtMs: Long,
     val seq: Long,
 )
+
+/** 收到讚的通知會停留多久；期間再有人按讚就併進同一則 */
+const val LIKE_TOAST_MS = 3000L
+/** 對同一個人按讚後，要等多久才能再按 */
+const val LIKE_COOLDOWN_MS = 5000L
+
+/** 收到讚的通知：[names] 是這一波按讚的人（最新的在前），[seq] 是最後一個讚的時間。 */
+data class LikeToast(val names: List<String>, val seq: Long)
+
+/** 通知還在畫面上時又有人按讚，就併進同一則（同一人不重複列名）；否則開一則新的。 */
+fun mergeLikeToast(current: LikeToast?, fromName: String, nowMs: Long): LikeToast =
+    if (current != null && nowMs - current.seq < LIKE_TOAST_MS) LikeToast(listOf(fromName) + (current.names - fromName), nowMs)
+    else LikeToast(listOf(fromName), nowMs)
 
 data class PodiumAlert(
     val rank: Int, // 1, 2, or 3
@@ -222,6 +245,10 @@ data class RaceUiState(
     val newRunnerAlert: RunnerJoinedAlert? = null,
     /** 前三名完賽通知（步驟 8） */
     val podiumAlert: PodiumAlert? = null,
+    /** 別人給我的讚（通知用） */
+    val likeToast: LikeToast? = null,
+    /** 我對每位選手最後一次按讚的時間（冷卻用） */
+    val likedAtMs: Map<String, Long> = emptyMap(),
     /** 已通知完賽的凸台名次（避免重複彈出） */
     val notifiedPodiumRanks: Set<Int> = emptySet(),
     /** 比賽關閉時間戳記（用於 30 秒自動返回大廳倒數） */
@@ -621,11 +648,11 @@ class RaceViewModel(app: Application) : AndroidViewModel(app), RaceClient.Listen
     override fun onJoinRejected(reason: String) {
         val room = _state.value.roomId.replace('_', ' ')
         val why = when (reason) {
-            "REGISTRATION_CLOSED" -> "ENTRY CLOSED"
-            "ROOM_FULL" -> "ROOM FULL"
-            "RUNNER_ID_IN_USE" -> "RUNNER ID ALREADY IN USE ON ANOTHER TREADMILL"
-            "ROOM_NOT_FOUND" -> "RACE NO LONGER EXISTS"
-            else -> "ENTRY CLOSED"
+            "REGISTRATION_CLOSED" -> str(R.string.notice_entry_closed)
+            "ROOM_FULL" -> str(R.string.room_full)
+            "RUNNER_ID_IN_USE" -> str(R.string.notice_nickname_in_use)
+            "ROOM_NOT_FOUND" -> str(R.string.notice_race_gone)
+            else -> str(R.string.notice_entry_closed)
         }
         leaveToLobby("$room — $why")
     }
@@ -746,7 +773,28 @@ class RaceViewModel(app: Application) : AndroidViewModel(app), RaceClient.Listen
 
     override fun onRaceCancelled() {
         val room = _state.value.roomId.replace('_', ' ')
-        leaveToLobby("$room — RACE CANCELLED BY ORGANIZER")
+        leaveToLobby("$room — ${str(R.string.notice_cancelled)}")
+    }
+
+    /** 對同場選手按讚。同一個人冷卻中就不送，按鈕也會亮著提示。 */
+    fun like(toRunnerId: String) {
+        val now = serverNow()
+        val s = _state.value
+        if (now - (s.likedAtMs[toRunnerId] ?: 0L) < LIKE_COOLDOWN_MS) return
+        // 沒送出去（斷線中）就不進冷卻，按鈕不亮，選手知道要再按一次
+        if (client?.sendLike(toRunnerId) != true) return
+        _state.value = s.copy(likedAtMs = s.likedAtMs + (toRunnerId to now))
+    }
+
+    override fun onLike(event: LikeEvent) {
+        // 別人之間的讚不用通知，讚數會跟著下一筆榜單更新
+        if (event.toRunnerId != _state.value.profile.runnerId) return
+        _state.update { it.copy(likeToast = mergeLikeToast(it.likeToast, event.fromName, System.currentTimeMillis())) }
+    }
+
+    /** 通知時間到就收起；期間若併入了新的讚（seq 變了）就留著。 */
+    fun dismissLikeToast(seq: Long) {
+        _state.update { if (it.likeToast?.seq == seq) it.copy(likeToast = null) else it }
     }
 
     override fun onRunnerJoined(event: RunnerJoinedEvent) {
@@ -995,6 +1043,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        uiResources = resources
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(background = Carbon, surface = Deep)) {
                 val vm: RaceViewModel = viewModel()
@@ -1060,9 +1109,9 @@ private fun Setup(initial: Profile, vm: RaceViewModel) {
                 .padding(horizontal = (40 * k).dp, vertical = (32 * k).dp),
             verticalArrangement = Arrangement.spacedBy((12 * k).dp),
         ) {
-            SoftLabel("WELCOME", Cyan, k, 15f)
+            SoftLabel(str(R.string.setup_welcome), Cyan, k, 15f)
             Text(
-                "Ready to race?", color = Color.White, fontFamily = Grotesk, fontWeight = FontWeight.Bold,
+                str(R.string.setup_title), color = Color.White, fontFamily = Grotesk, fontWeight = FontWeight.Bold,
                 fontSize = (30 * k).sp, letterSpacing = (-0.4 * k).sp,
             )
             Spacer(Modifier.height((4 * k).dp))
@@ -1082,13 +1131,13 @@ private fun Setup(initial: Profile, vm: RaceViewModel) {
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { enter() }),
             )
-            Field("你的暱稱 / Nickname", name) { name = it.take(NICKNAME_MAX) }
+            Field(str(R.string.setup_nickname), name) { name = it.take(NICKNAME_MAX) }
             if (showSettings) {
-                Field("伺服器", host) { host = it }
-                Field("國碼 (ISO 兩碼)", country) { country = it }
+                Field(str(R.string.setup_server), host) { host = it }
+                Field(str(R.string.setup_country), country) { country = it }
             }
             Spacer(Modifier.height((8 * k).dp))
-            Box(Modifier.alpha(if (ready) 1f else .35f)) { PrimaryPill("ENTER LOBBY", k, enter) }
+            Box(Modifier.alpha(if (ready) 1f else .35f)) { PrimaryPill(str(R.string.setup_enter), k, enter) }
             if (showSettings) {
                 // 展示用：不連伺服器，直接看 HUD 與賽前畫面
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy((10 * k).dp)) {
@@ -1109,7 +1158,7 @@ private fun Setup(initial: Profile, vm: RaceViewModel) {
                 Modifier.align(Alignment.End).clip(RoundedCornerShape(50))
                     .clickable { showSettings = !showSettings }
                     .padding(horizontal = (10 * k).dp, vertical = (6 * k).dp),
-            ) { SoftLabel(if (showSettings) "HIDE SETTINGS" else "SETTINGS", Label, k, 11f) }
+            ) { SoftLabel(str(if (showSettings) R.string.setup_hide_settings else R.string.setup_settings), Label, k, 11f) }
         }
     }
 }
@@ -1187,7 +1236,7 @@ private fun Hud(s: RaceUiState, vm: RaceViewModel) {
             Box(
                 Modifier.align(Alignment.Center).glass(k, Coral.copy(alpha = .6f), Color(0xCC1A0A12))
                     .padding(horizontal = (48 * k).dp, vertical = (28 * k).dp)
-            ) { Glow("SAFETY KEY DETACHED", Coral, k, 40f) }
+            ) { Glow(str(R.string.hud_safety_key), Coral, k, 40f) }
         }
 
         // 發令鳴槍起跑瞬間自動消除可能仍在畫面的加入提示，專注比賽
@@ -1210,6 +1259,11 @@ private fun Hud(s: RaceUiState, vm: RaceViewModel) {
             }
         }
 
+        // 收到讚的通知：不擋主要數字、不需要點掉
+        s.likeToast?.let { toast ->
+            LikeToastOverlay(toast, k, audio, onDone = { vm.dismissLikeToast(toast.seq) })
+        }
+
         // 前三名完賽通知浮層（步驟 8：凸台完賽特效）
         s.podiumAlert?.let { alert ->
             PodiumAlertOverlay(
@@ -1228,17 +1282,10 @@ private fun Hud(s: RaceUiState, vm: RaceViewModel) {
 
 private const val RUNNER_ALERT_DURATION_MS = 5000L
 
-private fun countryFullName(code: String?): String = when (code?.uppercase()) {
-    "KE" -> "KENYA"
-    "TW" -> "TAIWAN"
-    "US", "USA" -> "USA"
-    "JP" -> "JAPAN"
-    "GB" -> "GREAT BRITAIN"
-    "DE" -> "GERMANY"
-    "FR" -> "FRANCE"
-    "ETH", "ET" -> "ETHIOPIA"
-    else -> code?.uppercase() ?: "ATHLETE"
-}
+private fun countryFullName(code: String?): String =
+    code?.takeIf { it.isNotBlank() }
+        ?.let { Locale("", it.uppercase()).getDisplayCountry(uiResources.configuration.locales[0]).uppercase() }
+        ?: str(R.string.athlete)
 
 /** 削角多邊形（Chamfer Corner Cut），與 Stitch 設計中的 .clip-chamfer-corner 100% 對齊 */
 class ChamferCutShape(private val cut: Float) : androidx.compose.ui.graphics.Shape {
@@ -1391,7 +1438,7 @@ private fun BoxScope.NewRunnerOverlay(
                         }
                         Spacer(Modifier.width((10 * k).dp))
                         Text(
-                            text = "⚡ NEW CHALLENGER JOINED HEAT",
+                            text = str(R.string.alert_joined),
                             color = Cyan,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.Bold,
@@ -1405,7 +1452,7 @@ private fun BoxScope.NewRunnerOverlay(
                     val openSlots = max(0, totalSlots - evt.fieldSize)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "${evt.fieldSize} / $totalSlots ATHLETES READY",
+                            text = str(R.string.alert_ready_fmt, evt.fieldSize, totalSlots),
                             color = Gold,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.Bold,
@@ -1419,7 +1466,7 @@ private fun BoxScope.NewRunnerOverlay(
                             fontSize = (13 * k).sp,
                         )
                         Text(
-                            text = "$openSlots SLOTS OPEN",
+                            text = str(R.string.alert_slots_fmt, openSlots),
                             color = Coral,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.SemiBold,
@@ -1497,7 +1544,7 @@ private fun BoxScope.NewRunnerOverlay(
                                     .padding(horizontal = (12 * k).dp, vertical = (3 * k).dp)
                             ) {
                                 Text(
-                                    text = "LANE %02d".format(evt.lane ?: evt.fieldSize),
+                                    text = str(R.string.alert_lane_fmt, evt.lane ?: evt.fieldSize),
                                     color = Carbon,
                                     fontFamily = Grotesk,
                                     fontWeight = FontWeight.ExtraBold,
@@ -1524,7 +1571,7 @@ private fun BoxScope.NewRunnerOverlay(
                             )
                             Spacer(Modifier.width((6 * k).dp))
                             Text(
-                                text = "TREADMILL CONSOLE #%02d".format(evt.lane ?: 3),
+                                text = str(R.string.alert_console_fmt, evt.lane ?: 3),
                                 color = Label,
                                 fontFamily = Grotesk,
                                 fontWeight = FontWeight.SemiBold,
@@ -1697,7 +1744,7 @@ private fun BoxScope.NewRunnerOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "AUTO-DISMISS",
+                            text = str(R.string.auto_dismiss),
                             color = Label,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.SemiBold,
@@ -1746,7 +1793,7 @@ private fun BoxScope.NewRunnerOverlay(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "✕ DISMISS",
+                                text = str(R.string.dismiss),
                                 color = Color.White,
                                 fontFamily = Grotesk,
                                 fontWeight = FontWeight.SemiBold,
@@ -1763,7 +1810,7 @@ private fun BoxScope.NewRunnerOverlay(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "◎ TAP TO VIEW PROFILE",
+                                text = str(R.string.alert_view_profile),
                                 color = Carbon,
                                 fontFamily = Grotesk,
                                 fontWeight = FontWeight.ExtraBold,
@@ -1837,10 +1884,10 @@ private fun BoxScope.PodiumAlertOverlay(
     )
 
     val (accentColor, medalBadge, titleText) = when (alert.rank) {
-        1 -> Triple(Gold, "🥇 GOLD MEDAL", "1ST PLACE CHAMPION")
-        2 -> Triple(Color(0xFFC0D8E0), "🥈 SILVER MEDAL", "2ND PLACE FINISHER")
-        3 -> Triple(Color(0xFFCD7F32), "🥉 BRONZE MEDAL", "3RD PLACE PODIUM")
-        else -> Triple(Cyan, "⭐ PODIUM", "FINISHER")
+        1 -> Triple(Gold, str(R.string.medal_gold), str(R.string.medal_gold_sub))
+        2 -> Triple(Color(0xFFC0D8E0), str(R.string.medal_silver), str(R.string.medal_silver_sub))
+        3 -> Triple(Color(0xFFCD7F32), str(R.string.medal_bronze), str(R.string.medal_bronze_sub))
+        else -> Triple(Cyan, str(R.string.medal_podium), str(R.string.medal_podium_sub))
     }
 
     Box(
@@ -1909,7 +1956,7 @@ private fun BoxScope.PodiumAlertOverlay(
                         )
                         Spacer(Modifier.width((10 * k).dp))
                         Text(
-                            text = "PODIUM FINISH EVENT · HEAT BROADCAST",
+                            text = str(R.string.podium_banner),
                             color = accentColor,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.Bold,
@@ -1971,7 +2018,7 @@ private fun BoxScope.PodiumAlertOverlay(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (alert.isMe) "YOU FINISHED" else "HEAT FINISHER",
+                                text = str(if (alert.isMe) R.string.podium_you_finished else R.string.podium_heat_finisher),
                                 color = if (alert.isMe) Cyan else Label,
                                 fontFamily = Grotesk,
                                 fontWeight = FontWeight.Bold,
@@ -2043,14 +2090,14 @@ private fun BoxScope.PodiumAlertOverlay(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column {
-                                Text("OFFICIAL FINISH TIME", color = Label, fontFamily = Grotesk, fontSize = (11 * k).sp, fontWeight = FontWeight.Medium)
+                                Text(str(R.string.podium_finish_time), color = Label, fontFamily = Grotesk, fontSize = (11 * k).sp, fontWeight = FontWeight.Medium)
                                 Spacer(Modifier.height((2 * k).dp))
                                 Glow(fmtClock(elapsedMs), accentColor, k, 24f, glow = true)
                             }
                             Column(horizontalAlignment = Alignment.End) {
-                                Text("RESULT STATUS", color = Label, fontFamily = Grotesk, fontSize = (11 * k).sp, fontWeight = FontWeight.Medium)
+                                Text(str(R.string.podium_result_status), color = Label, fontFamily = Grotesk, fontSize = (11 * k).sp, fontWeight = FontWeight.Medium)
                                 Spacer(Modifier.height((2 * k).dp))
-                                Text("OFFICIAL FINISH", color = Color.White, fontFamily = Grotesk, fontSize = (15 * k).sp, fontWeight = FontWeight.Bold)
+                                Text(str(R.string.official_finish), color = Color.White, fontFamily = Grotesk, fontSize = (15 * k).sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -2072,7 +2119,7 @@ private fun BoxScope.PodiumAlertOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "AUTO-DISMISS",
+                            text = str(R.string.auto_dismiss),
                             color = Label,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.SemiBold,
@@ -2111,7 +2158,7 @@ private fun BoxScope.PodiumAlertOverlay(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "CONTINUE RACE",
+                            text = str(R.string.podium_continue),
                             color = Carbon,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.ExtraBold,
@@ -2139,25 +2186,25 @@ private fun alertLook(state: TensionState?, popup: TensionPopup?, st: Standing?)
     val from = popup?.fromRank
     val to = popup?.toRank
     val moved = if (from != null && to != null) abs(from - to) else 1
-    val positions = if (moved == 1) "POSITION" else "POSITIONS"
+    val positions = str(if (moved == 1) R.string.position_one else R.string.position_many)
     return when {
         event == TensionEvent.OVERTAKE -> AlertLook(
-            "OVERTAKE", "+$moved $positions", "+$moved $positions", "P$from → P$to", Cyan, R.drawable.pict_overtake,
+            str(R.string.tension_overtake), "+$moved $positions", "+$moved $positions", "P$from → P$to", Cyan, R.drawable.pict_overtake,
         )
         event == TensionEvent.OVERTAKEN -> AlertLook(
-            "POSITION LOST", "−$moved $positions", "−$moved $positions", "P$from → P$to", Coral, R.drawable.pict_closing,
+            str(R.string.tension_lost), "−$moved $positions", "−$moved $positions", "P$from → P$to", Coral, R.drawable.pict_closing,
         )
         event == TensionEvent.BECAME_LEADER || state == TensionState.LEADING -> AlertLook(
-            "YOU ARE LEADING", "LEADING", "LEADING",
-            "+${st?.behindGapM?.let { abs(it).roundToInt() } ?: "--"} m over P${st?.behindRank ?: 2}", Gold, R.drawable.pict_leading,
+            str(R.string.tension_you_lead), str(R.string.leading), str(R.string.leading),
+            str(R.string.tension_lead_fmt, st?.behindGapM?.let { abs(it).roundToInt() } ?: "--", st?.behindRank ?: 2), Gold, R.drawable.pict_leading,
         )
         state == TensionState.CLOSING_IN -> AlertLook(
-            "WATCH OUT", "P${st?.behindRank ?: "-"} CLOSING IN", "P${st?.behindRank ?: "-"} CLOSING IN",
-            "${fmtGap(st?.behindGapM, st?.behindGapMs)} behind you", Coral, R.drawable.pict_closing,
+            str(R.string.tension_watch_out), str(R.string.tension_closing_fmt, st?.behindRank ?: "-"), str(R.string.tension_closing_fmt, st?.behindRank ?: "-"),
+            str(R.string.tension_behind_fmt, fmtGap(st?.behindGapM, st?.behindGapMs)), Coral, R.drawable.pict_closing,
         )
         state == TensionState.CATCHING -> AlertLook(
-            "ALMOST THERE", "CATCHING P${st?.aheadRank ?: "-"}", "CATCHING P${st?.aheadRank ?: "-"}",
-            "${fmtGap(st?.aheadGapM, st?.aheadGapMs)} ahead", Cyan, R.drawable.pict_catching,
+            str(R.string.tension_almost), str(R.string.tension_catching_fmt, st?.aheadRank ?: "-"), str(R.string.tension_catching_fmt, st?.aheadRank ?: "-"),
+            str(R.string.tension_ahead_fmt, fmtGap(st?.aheadGapM, st?.aheadGapMs)), Cyan, R.drawable.pict_catching,
         )
         else -> null
     }
@@ -2339,7 +2386,7 @@ private fun CountdownOverlay(phase: CountdownPhase, startAt: Long, now: Long, k:
                         }) { Glow("$secs", Gold, k, 300f) }
                     }
                     Spacer(Modifier.height((8 * k).dp))
-                    SoftLabel("GET SET", Label, k, 30f)
+                    SoftLabel(str(R.string.get_set), Label, k, 30f)
                 }
             }
         }
@@ -2452,6 +2499,9 @@ private class CountdownAudio(context: Context) {
         if (voiceReady) speak(null, word)
     }
 
+    /** 短提示音（收到讚）。 */
+    fun ping() = beep(CountdownBeep.SHORT)
+
     private fun speak(kind: CountdownBeep?, word: String): Boolean = runCatching {
         val params = Bundle().apply {
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
@@ -2504,7 +2554,7 @@ private fun ViewModeToggle(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ModeTab(
-            label = "COCKPIT",
+            label = str(R.string.view_cockpit),
             active = current == RaceViewMode.COCKPIT,
             k = k,
             modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -2512,7 +2562,7 @@ private fun ViewModeToggle(
         )
         Spacer(Modifier.width((4 * k).dp))
         ModeTab(
-            label = "LEADERBOARD",
+            label = str(R.string.view_leaderboard),
             active = current == RaceViewMode.LEADERBOARD,
             k = k,
             modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -2563,7 +2613,7 @@ private fun TopBar(
                 .background(Color.White.copy(alpha = .18f))
         )
         SoftLabel(
-            "ROOM ${s.roomId.replace('_', ' ')}  ·  %,dm".format(s.raceDistanceM.roundToInt()),
+            str(R.string.hud_room_fmt, s.roomId.replace('_', ' '), s.raceDistanceM.roundToInt()),
             Color.White.copy(alpha = .8f), k, 18f,
         )
     }
@@ -2586,18 +2636,18 @@ private fun TopBar(
         val counting = phase is CountdownPhase.Counting
         SoftLabel(
             when {
-                s.closed -> "OFFICIAL RESULTS"
-                s.dnf -> "DNF"
-                startAt == null -> "STANDBY"
-                counting -> "GET SET"
-                s.finishTimeMs != null -> "FINISHED"
-                else -> "RUNNING RACE"
+                s.closed -> str(R.string.hud_official_results)
+                s.dnf -> str(R.string.dnf)
+                startAt == null -> str(R.string.hud_standby)
+                counting -> str(R.string.get_set)
+                s.finishTimeMs != null -> str(R.string.finished)
+                else -> str(R.string.hud_running)
             }, Label, k, 18f,
         )
         Spacer(Modifier.width((14 * k).dp))
         Glow(
             when {
-                s.closed -> "RACE CLOSED"
+                s.closed -> str(R.string.hud_race_closed)
                 s.dnf -> "%,dm".format(s.distance.roundToInt())
                 startAt == null -> "--:--"
                 phase is CountdownPhase.Counting -> "T-${phase.secondsLeft}"
@@ -2624,18 +2674,18 @@ private fun TopBar(
                         .border((1.2f * k).dp, Coral, RoundedCornerShape(50))
                         .padding(horizontal = (12 * k).dp, vertical = (4 * k).dp),
                 ) {
-                    Glow("⚡ FINAL SPRINT $timeText", Coral, k, 15f, glow = true)
+                    Glow(str(R.string.final_sprint_fmt, timeText), Coral, k, 15f, glow = true)
                 }
             } else {
-                SoftLabel("CUTOFF $timeText", Label, k, 15f)
+                SoftLabel(str(R.string.cutoff_fmt, timeText), Label, k, 15f)
             }
             Spacer(Modifier.width((20 * k).dp))
         }
-        StatusDot("BELT", s.treadmillConnected, k)
+        StatusDot(str(R.string.hud_belt), s.treadmillConnected, k)
         Spacer(Modifier.width((14 * k).dp))
-        StatusDot(if (s.serverConnected) "${s.rttMs}ms" else "OFFLINE", s.serverConnected, k)
+        StatusDot(if (s.serverConnected) "${s.rttMs}ms" else str(R.string.offline), s.serverConnected, k)
         Spacer(Modifier.width((24 * k).dp))
-        SoftLabel("INCLINE", Label, k, 18f)
+        SoftLabel(str(R.string.hud_incline), Label, k, 18f)
         Spacer(Modifier.width((8 * k).dp))
         Glow("%.1f%%".format(s.incline), Color.White, k, 26f, glow = false)
         if (s.canLeave) {
@@ -2645,7 +2695,7 @@ private fun TopBar(
                     .border((1 * k).dp, Color.White.copy(alpha = .25f), RoundedCornerShape(50))
                     .clickable(onClick = onLeave)
                     .padding(horizontal = (18 * k).dp, vertical = (9 * k).dp),
-            ) { SoftLabel("‹ LOBBY", Color.White, k, 15f) }
+            ) { SoftLabel(str(R.string.hud_back_lobby), Color.White, k, 15f) }
         }
     }
 
@@ -2689,7 +2739,7 @@ private fun PaceDial(s: RaceUiState, k: Float) =
             glowArc(Cyan, 115f, 130f, size.minDimension / 2f - 12f * k, 9f * k)
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            SoftLabel("PACE", Label, k, 20f)
+            SoftLabel(str(R.string.pace), Label, k, 20f)
             Glow(fmtPace(s.pace), Cyan, k, 86f)
             SoftLabel("/km", Label, k, 22f)
         }
@@ -2715,16 +2765,16 @@ private fun SpeedRing(s: RaceUiState, now: Long, k: Float) {
             glowArc(Coral, -55f, 105f, size.minDimension / 2f - 12f * k, 4f * k, strength = .45f)
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            SoftLabel("SPEED", Label, k, 20f)
+            SoftLabel(str(R.string.speed), Label, k, 20f)
             Row(verticalAlignment = Alignment.Bottom) {
                 Glow("%.1f".format(s.speedKmh), Color.White, k, 44f, glow = false)
                 SoftLabel(" km/h", Label, k, 20f, Modifier.padding(bottom = (8 * k).dp))
             }
             val (big, caption, color) = when {
-                s.dnf -> Triple("%,dm".format(s.distance.roundToInt()), "DID NOT FINISH", Coral)
+                s.dnf -> Triple("%,dm".format(s.distance.roundToInt()), str(R.string.hud_did_not_finish), Coral)
                 // 環內空間有限，只顯示到秒；精確成績在頂列
-                s.finishTimeMs != null -> Triple(etaText(s, now).substringBefore('.'), "FINISH TIME", Gold)
-                else -> Triple(etaText(s, now).substringBefore('.'), "EST. FINISH", Cyan)
+                s.finishTimeMs != null -> Triple(etaText(s, now).substringBefore('.'), str(R.string.hud_finish_time), Gold)
+                else -> Triple(etaText(s, now).substringBefore('.'), str(R.string.hud_est_finish), Cyan)
             }
             Glow(big, color, k, 96f)
             SoftLabel(caption, Label, k, 15f)
@@ -2772,7 +2822,7 @@ private fun LeaderboardCard(s: RaceUiState, k: Float, onExpand: () -> Unit = {})
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SoftLabel("LIVE LEADERBOARD", Color.White.copy(alpha = .9f), k, 17f)
+        SoftLabel(str(R.string.hud_live_leaderboard), Color.White.copy(alpha = .9f), k, 17f)
         Row(
             Modifier.clip(RoundedCornerShape(50))
                 .background(Cyan.copy(alpha = .12f))
@@ -2782,7 +2832,7 @@ private fun LeaderboardCard(s: RaceUiState, k: Float, onExpand: () -> Unit = {})
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "EXPAND ›",
+                str(R.string.hud_expand),
                 color = Cyan,
                 fontFamily = Grotesk,
                 fontWeight = FontWeight.Bold,
@@ -2805,14 +2855,14 @@ private fun LeaderboardCard(s: RaceUiState, k: Float, onExpand: () -> Unit = {})
         }
         Spacer(Modifier.weight(1f))
         Column(horizontalAlignment = Alignment.End) {
-            SoftLabel(if (leading) "LEAD OVER P2" else "GAP TO LEADER", Label, k, 15f)
+            SoftLabel(str(if (leading) R.string.hud_lead_over_p2 else R.string.hud_gap_to_leader), Label, k, 15f)
             val gap = if (leading) fmtMetres(s.gapToNeighbourM?.let { abs(it) }) else fmtMetres(s.gapToLeaderM)
             Glow(gap, if (leading) Gold else Coral, k, gapSize(gap))
             SoftLabel(
                 when {
-                    leading -> "LEADING"
-                    s.closingOnLeader == true -> "▲ CLOSING"
-                    s.closingOnLeader == false -> "▼ OPENING"
+                    leading -> str(R.string.leading)
+                    s.closingOnLeader == true -> str(R.string.hud_closing)
+                    s.closingOnLeader == false -> str(R.string.hud_opening)
                     else -> " "
                 }, Label, k, 12f,
             )
@@ -2820,7 +2870,7 @@ private fun LeaderboardCard(s: RaceUiState, k: Float, onExpand: () -> Unit = {})
     }
     GlassDivider(k)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-        SoftLabel(if (leading) "NEAREST CHASER" else "GAP TO RUNNER AHEAD", Label, k, 15f)
+        SoftLabel(str(if (leading) R.string.hud_nearest_chaser else R.string.hud_gap_ahead), Label, k, 15f)
         fmtMetres(s.gapToNeighbourM).let { Glow(it, Cyan, k, gapSize(it)) }
     }
 }
@@ -2843,10 +2893,10 @@ private fun SpeedControl(s: RaceUiState, vm: RaceViewModel, enabled: Boolean, k:
     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
         SoftLabel(
             when {
-                enabled -> "TARGET SPEED"
-                s.startAtServerTime == null -> "UNLOCKS AT START"
-                s.finishTimeMs == null && !s.closed -> "GET SET"
-                else -> "RACE OVER"
+                enabled -> str(R.string.hud_target_speed)
+                s.startAtServerTime == null -> str(R.string.hud_unlocks)
+                s.finishTimeMs == null && !s.closed -> str(R.string.get_set)
+                else -> str(R.string.hud_race_over)
             }, Label, k, 12f,
         )
         Glow(
@@ -2874,7 +2924,7 @@ private fun CompetitionTrack(s: RaceUiState, k: Float) {
     val leaderPct = s.leaderDistanceM?.let { (it / s.raceDistanceM).coerceIn(0.0, 1.0).toFloat() }
     val fill = if (s.finishTimeMs != null) Gold else Cyan
     Column(Modifier.fillMaxWidth().padding(horizontal = (110 * k).dp)) {
-        SoftLabel("%,dm COMPETITION TRACK".format(s.raceDistanceM.roundToInt()), Color.White.copy(alpha = .8f), k, 18f)
+        SoftLabel(str(R.string.hud_track_fmt, s.raceDistanceM.roundToInt()), Color.White.copy(alpha = .8f), k, 18f)
         Spacer(Modifier.height((6 * k).dp))
         Canvas(Modifier.fillMaxWidth().height((48 * k).dp)) {
             val barH = 28f * k
@@ -2949,7 +2999,7 @@ private fun LeaderboardView(
         ) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Glow("LIVE LEADERBOARD", Cyan, k, 26f, glow = false)
+                    Glow(str(R.string.hud_live_leaderboard), Cyan, k, 26f, glow = false)
                     Spacer(Modifier.width((12 * k).dp))
                     Box(
                         Modifier.clip(RoundedCornerShape(50))
@@ -2958,7 +3008,7 @@ private fun LeaderboardView(
                             .padding(horizontal = (10 * k).dp, vertical = (3 * k).dp)
                     ) {
                         Text(
-                            "${entries.size} ATHLETES",
+                            str(R.string.lb_athletes_fmt, entries.size),
                             color = Gold,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.Bold,
@@ -2969,7 +3019,7 @@ private fun LeaderboardView(
                 }
                 Spacer(Modifier.height((4 * k).dp))
                 SoftLabel(
-                    "DYNAMIC STANDINGS · TAP ROW OR TOGGLE VIEW TO RETURN",
+                    str(R.string.lb_hint),
                     Label, k, 13f,
                 )
             }
@@ -2995,23 +3045,24 @@ private fun LeaderboardView(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.width((56 * k).dp), contentAlignment = Alignment.CenterStart) {
-                SoftLabel("POS", Label, k, 13f)
+                SoftLabel(str(R.string.col_pos), Label, k, 13f)
             }
             Box(Modifier.weight(2.6f)) {
-                SoftLabel("ATHLETE", Label, k, 13f)
+                SoftLabel(str(R.string.athlete), Label, k, 13f)
             }
             Box(Modifier.weight(2.8f)) {
-                SoftLabel("PROGRESS & DISTANCE", Label, k, 13f)
+                SoftLabel(str(R.string.col_progress), Label, k, 13f)
             }
             Box(Modifier.width((90 * k).dp), contentAlignment = Alignment.CenterEnd) {
-                SoftLabel("PACE", Label, k, 13f)
+                SoftLabel(str(R.string.pace), Label, k, 13f)
             }
             Box(Modifier.width((90 * k).dp), contentAlignment = Alignment.CenterEnd) {
-                SoftLabel("SPEED", Label, k, 13f)
+                SoftLabel(str(R.string.speed), Label, k, 13f)
             }
             Box(Modifier.width((120 * k).dp), contentAlignment = Alignment.CenterEnd) {
-                SoftLabel("GAP / STATUS", Label, k, 13f)
+                SoftLabel(str(R.string.col_gap_status), Label, k, 13f)
             }
+            Spacer(Modifier.width(LIKE_COLUMN_W * k))
         }
 
         Spacer(Modifier.height((8 * k).dp))
@@ -3029,6 +3080,10 @@ private fun LeaderboardView(
                     raceDistanceM = s.raceDistanceM,
                     k = k,
                     modifier = Modifier.animateItem(),
+                    // 起跑後才能按讚（伺服器也會擋）
+                    canLike = s.startAtServerTime?.let { now >= it } == true,
+                    likeCooling = now - (s.likedAtMs[entry.runnerId] ?: 0L) < LIKE_COOLDOWN_MS,
+                    onLike = { vm.like(entry.runnerId) },
                 )
             }
         }
@@ -3042,6 +3097,9 @@ private fun LeaderboardRow(
     raceDistanceM: Double,
     k: Float,
     modifier: Modifier = Modifier,
+    canLike: Boolean = false,
+    likeCooling: Boolean = false,
+    onLike: () -> Unit = {},
 ) {
     val isP1 = entry.rank == 1
     val isP2 = entry.rank == 2
@@ -3132,7 +3190,7 @@ private fun LeaderboardRow(
                         .padding(horizontal = (8 * k).dp, vertical = (2 * k).dp)
                 ) {
                     Text(
-                        text = "YOU",
+                        text = str(R.string.you),
                         color = Carbon,
                         fontFamily = Grotesk,
                         fontWeight = FontWeight.ExtraBold,
@@ -3218,13 +3276,13 @@ private fun LeaderboardRow(
         Box(Modifier.width((120 * k).dp), contentAlignment = Alignment.CenterEnd) {
             when {
                 entry.status == "FINISHED" || entry.finishTimeMs != null -> {
-                    Glow("FINISHED", Gold, k, 15f)
+                    Glow(str(R.string.finished), Gold, k, 15f)
                 }
                 entry.status == "DNF" -> {
-                    Glow("DNF", Coral, k, 15f)
+                    Glow(str(R.string.dnf), Coral, k, 15f)
                 }
                 isP1 -> {
-                    Glow("LEADER", Gold, k, 15f, glow = true)
+                    Glow(str(R.string.lb_leader), Gold, k, 15f, glow = true)
                 }
                 entry.gapToLeaderMs != null -> {
                     Column(horizontalAlignment = Alignment.End) {
@@ -3235,12 +3293,93 @@ private fun LeaderboardRow(
                             size = 16f,
                             glow = false,
                         )
-                        SoftLabel("TO P1", Label, k, 11f)
+                        SoftLabel(str(R.string.lb_to_p1), Label, k, 11f)
                     }
                 }
                 else -> {
                     SoftLabel("--", Label, k, 14f)
                 }
+            }
+        }
+
+        // 7. 讚
+        LikeCell(entry.likes, showButton = canLike && !isMe, cooling = likeCooling, k = k, onLike = onLike)
+    }
+}
+
+private val LIKE_COLUMN_W = 112.dp
+
+/**
+ * 讚數加讚按鈕。選手是邊跑邊按，按鈕刻意做大；自己那一列只顯示收到的讚數。
+ * 冷卻中按鈕亮著，讓人知道剛才那一下有送出去。
+ */
+@Composable
+private fun LikeCell(likes: Int, showButton: Boolean, cooling: Boolean, k: Float, onLike: () -> Unit) = Row(
+    Modifier.width(LIKE_COLUMN_W * k),
+    horizontalArrangement = Arrangement.End,
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    if (likes > 0) {
+        Text(
+            if (showButton) "$likes" else "👍 $likes",
+            color = if (cooling) Cyan else Label, fontFamily = Grotesk, fontWeight = FontWeight.Bold, fontSize = (15 * k).sp,
+        )
+    }
+    if (showButton) {
+        Spacer(Modifier.width((8 * k).dp))
+        Box(
+            Modifier.width((60 * k).dp).height((44 * k).dp)
+                .clip(RoundedCornerShape(50))
+                .background(if (cooling) Cyan.copy(alpha = .28f) else Color.White.copy(alpha = .06f))
+                .border((1.2f * k).dp, if (cooling) Cyan else Color.White.copy(alpha = .28f), RoundedCornerShape(50))
+                .clickable(onClick = onLike),
+            contentAlignment = Alignment.Center,
+        ) { Text("👍", fontSize = (20 * k).sp) }
+    }
+}
+
+/** 有人給我按讚：上方滑入對方的頭像與暱稱，時間到自動收起；多人按讚合併成一則。 */
+@Composable
+private fun LikeToastOverlay(toast: LikeToast, k: Float, audio: CountdownAudio, onDone: () -> Unit) {
+    LaunchedEffect(toast.seq) {
+        audio.ping()
+        delay(LIKE_TOAST_MS)
+        onDone()
+    }
+    val shown = remember { androidx.compose.animation.core.MutableTransitionState(false).apply { targetState = true } }
+    Box(Modifier.fillMaxSize().padding(top = (96 * k).dp), contentAlignment = Alignment.TopCenter) {
+        androidx.compose.animation.AnimatedVisibility(
+            visibleState = shown,
+            enter = androidx.compose.animation.fadeIn(tween(200)) +
+                androidx.compose.animation.slideInVertically(tween(260)) { -it },
+        ) {
+            Row(
+                Modifier.glass(k, Cyan.copy(alpha = .7f), Color(0xE6101820), radius = 50f)
+                    .padding(start = (10 * k).dp, end = (22 * k).dp, top = (8 * k).dp, bottom = (8 * k).dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 最多疊兩個頭像；頭像系統上線後這裡直接換成選手選的圖
+                toast.names.take(2).forEachIndexed { i, name ->
+                    Box(
+                        Modifier.offset(x = (-12 * i * k).dp).size((48 * k).dp)
+                            .clip(RoundedCornerShape(50)).background(if (i == 0) Cyan else Gold)
+                            .border((2 * k).dp, Carbon, RoundedCornerShape(50)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(initials(name), color = Carbon, fontFamily = Grotesk, fontWeight = FontWeight.Bold, fontSize = (17 * k).sp)
+                    }
+                }
+                Spacer(Modifier.width(((if (toast.names.size > 1) 2 else 14) * k).dp))
+                Column {
+                    Text(
+                        if (toast.names.size == 1) toast.names[0]
+                        else str(R.string.like_many_fmt, toast.names[0], toast.names.size - 1),
+                        color = Color.White, fontFamily = Grotesk, fontWeight = FontWeight.Bold, fontSize = (20 * k).sp, maxLines = 1,
+                    )
+                    SoftLabel(str(if (toast.names.size == 1) R.string.like_one else R.string.like_many), Cyan, k, 13f)
+                }
+                Spacer(Modifier.width((18 * k).dp))
+                Text("👍", fontSize = (30 * k).sp)
             }
         }
     }
@@ -3279,7 +3418,7 @@ private fun FinalLeaderboardView(
         ) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Glow("OFFICIAL FINAL RESULTS", Gold, k, 26f, glow = true)
+                    Glow(str(R.string.final_title), Gold, k, 26f, glow = true)
                     Spacer(Modifier.width((12 * k).dp))
                     Box(
                         Modifier.clip(RoundedCornerShape(50))
@@ -3288,7 +3427,7 @@ private fun FinalLeaderboardView(
                             .padding(horizontal = (10 * k).dp, vertical = (3 * k).dp)
                     ) {
                         Text(
-                            "EVENT CONCLUDED",
+                            str(R.string.final_concluded),
                             color = Gold,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.Bold,
@@ -3299,7 +3438,7 @@ private fun FinalLeaderboardView(
                 }
                 Spacer(Modifier.height((4 * k).dp))
                 SoftLabel(
-                    "%,dm WORLD TRACK COMPETITION · OFFICIAL STANDINGS LOCKED".format(s.raceDistanceM.roundToInt()),
+                    str(R.string.final_subtitle_fmt, s.raceDistanceM.roundToInt()),
                     Label, k, 13f,
                 )
             }
@@ -3320,7 +3459,7 @@ private fun FinalLeaderboardView(
                     )
                     Spacer(Modifier.width((8 * k).dp))
                     Text(
-                        text = "AUTO EXIT IN ${remainingSec ?: 30}s",
+                        text = str(R.string.final_auto_exit_fmt, remainingSec ?: 30),
                         color = Cyan,
                         fontFamily = Grotesk,
                         fontWeight = FontWeight.Bold,
@@ -3342,7 +3481,7 @@ private fun FinalLeaderboardView(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "‹ RETURN TO LOBBY",
+                        text = str(R.string.final_return),
                         color = Carbon,
                         fontFamily = Grotesk,
                         fontWeight = FontWeight.ExtraBold,
@@ -3378,7 +3517,7 @@ private fun FinalLeaderboardView(
                 Spacer(Modifier.width((12 * k).dp))
                 Column {
                     Text(
-                        text = if (isFinished) "CONGRATULATIONS, ${s.profile.name.uppercase()}!" else "TIME EXPIRED, ${s.profile.name.uppercase()}",
+                        text = str(if (isFinished) R.string.final_congrats_fmt else R.string.final_time_expired_fmt, s.profile.name.uppercase()),
                         color = Color.White,
                         fontFamily = Grotesk,
                         fontWeight = FontWeight.Bold,
@@ -3387,9 +3526,9 @@ private fun FinalLeaderboardView(
                     Text(
                         text = if (isFinished) {
                             val timeStr = if (startAt != null) fmtClock(s.finishTimeMs - startAt) else fmtClock(s.finishTimeMs)
-                            "You officially finished P${s.rank ?: 1} with time $timeStr · Avg Pace: ${s.pace}"
+                            str(R.string.final_finished_fmt, s.rank ?: 1, timeStr, s.pace)
                         } else {
-                            "Time cutoff reached (DNF) · Completed %,dm of %,dm".format(s.distance.roundToInt(), s.raceDistanceM.roundToInt())
+                            str(R.string.final_dnf_fmt, s.distance.roundToInt(), s.raceDistanceM.roundToInt())
                         },
                         color = Label,
                         fontFamily = Grotesk,
@@ -3405,7 +3544,7 @@ private fun FinalLeaderboardView(
                     .padding(horizontal = (12 * k).dp, vertical = (4 * k).dp),
             ) {
                 Text(
-                    text = if (isFinished) "STATUS: OFFICIAL FINISH" else "STATUS: DNF",
+                    text = str(if (isFinished) R.string.final_status_finish else R.string.final_status_dnf),
                     color = personalTagColor,
                     fontFamily = Grotesk,
                     fontWeight = FontWeight.Bold,
@@ -3425,23 +3564,24 @@ private fun FinalLeaderboardView(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.width((64 * k).dp), contentAlignment = Alignment.CenterStart) {
-                SoftLabel("POS", Label, k, 13f)
+                SoftLabel(str(R.string.col_pos), Label, k, 13f)
             }
             Box(Modifier.weight(2.6f)) {
-                SoftLabel("ATHLETE", Label, k, 13f)
+                SoftLabel(str(R.string.athlete), Label, k, 13f)
             }
             Box(Modifier.width((110 * k).dp), contentAlignment = Alignment.Center) {
-                SoftLabel("STATUS", Label, k, 13f)
+                SoftLabel(str(R.string.col_status), Label, k, 13f)
             }
             Box(Modifier.weight(2.2f), contentAlignment = Alignment.CenterEnd) {
-                SoftLabel("FINISH TIME / DISTANCE", Label, k, 13f)
+                SoftLabel(str(R.string.col_finish_distance), Label, k, 13f)
             }
             Box(Modifier.width((100 * k).dp), contentAlignment = Alignment.CenterEnd) {
-                SoftLabel("AVG PACE", Label, k, 13f)
+                SoftLabel(str(R.string.col_avg_pace), Label, k, 13f)
             }
             Box(Modifier.width((100 * k).dp), contentAlignment = Alignment.CenterEnd) {
-                SoftLabel("SPEED", Label, k, 13f)
+                SoftLabel(str(R.string.speed), Label, k, 13f)
             }
+            Spacer(Modifier.width(LIKE_COLUMN_W * k))
         }
 
         Spacer(Modifier.height((8 * k).dp))
@@ -3459,6 +3599,9 @@ private fun FinalLeaderboardView(
                     startAt = startAt,
                     k = k,
                     modifier = Modifier.animateItem(),
+                    // 賽後成績畫面也能互相按讚
+                    likeCooling = now - (s.likedAtMs[entry.runnerId] ?: 0L) < LIKE_COOLDOWN_MS,
+                    onLike = { vm.like(entry.runnerId) },
                 )
             }
         }
@@ -3472,6 +3615,8 @@ private fun FinalLeaderboardRow(
     startAt: Long?,
     k: Float,
     modifier: Modifier = Modifier,
+    likeCooling: Boolean = false,
+    onLike: () -> Unit = {},
 ) {
     val isP1 = entry.rank == 1
     val isP2 = entry.rank == 2
@@ -3566,7 +3711,7 @@ private fun FinalLeaderboardRow(
                                 .padding(horizontal = (6 * k).dp, vertical = (2 * k).dp)
                         ) {
                             Text(
-                                "YOU",
+                                str(R.string.you),
                                 color = Cyan,
                                 fontFamily = Grotesk,
                                 fontWeight = FontWeight.Bold,
@@ -3596,7 +3741,7 @@ private fun FinalLeaderboardRow(
                     .padding(horizontal = (10 * k).dp, vertical = (3 * k).dp)
             ) {
                 Text(
-                    text = if (isFinished) "FINISHED" else "DNF",
+                    text = str(if (isFinished) R.string.finished else R.string.dnf),
                     color = stColor,
                     fontFamily = Grotesk,
                     fontWeight = FontWeight.Bold,
@@ -3612,7 +3757,7 @@ private fun FinalLeaderboardRow(
                 entry.finishTimeMs != null && startAt != null -> fmtClock(max(0L, entry.finishTimeMs - startAt))
                 entry.finishTimeMs != null -> fmtClock(entry.finishTimeMs)
                 isFinished -> "--:--"
-                else -> "DNF (%,dm)".format(entry.distance.roundToInt())
+                else -> str(R.string.final_dnf_distance_fmt, entry.distance.roundToInt())
             }
             Text(
                 text = finishStr,
@@ -3644,6 +3789,9 @@ private fun FinalLeaderboardRow(
                 fontSize = (14 * k).sp,
             )
         }
+
+        // 7. 讚
+        LikeCell(entry.likes, showButton = !isMe, cooling = likeCooling, k = k, onLike = onLike)
     }
 }
 
@@ -4064,10 +4212,10 @@ private fun statusColor(status: String) = when (status) {
 }
 
 private fun statusBadge(status: String) = when (status) {
-    "OPEN" -> "OPEN FOR ENTRY"
-    "STARTING" -> "STARTING"
-    "RUNNING" -> "LIVE"
-    else -> "FINISHED"
+    "OPEN" -> str(R.string.status_open)
+    "STARTING" -> str(R.string.status_starting)
+    "RUNNING" -> str(R.string.status_live)
+    else -> str(R.string.finished)
 }
 
 /** 可報名的排最前面，其次倒數中、比賽中，已結束的放最後 */
@@ -4094,8 +4242,8 @@ private fun Lobby(s: RaceUiState, vm: RaceViewModel) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (rooms.isEmpty()) {
                     SoftLabel(
-                        if (s.lobbyOnline) "NO RACES YET — WAITING FOR THE ORGANIZER TO OPEN A HEAT"
-                        else "CONNECTING TO RACE SERVER…",
+                        if (s.lobbyOnline) str(R.string.lobby_no_races)
+                        else str(R.string.lobby_connecting),
                         Label, k, 17f,
                     )
                 } else {
@@ -4137,7 +4285,7 @@ private fun LobbyTopBar(s: RaceUiState, vm: RaceViewModel, k: Float) = Row(
         Modifier.padding(horizontal = (16 * k).dp).width((1 * k).dp).height((22 * k).dp)
             .background(Color.White.copy(alpha = .18f))
     )
-    SoftLabel("SELECT RACE", Color.White.copy(alpha = .8f), k, 18f)
+    SoftLabel(str(R.string.lobby_select_race), Color.White.copy(alpha = .8f), k, 18f)
     Spacer(Modifier.weight(1f))
 
     // 個人資料膠囊
@@ -4163,11 +4311,11 @@ private fun LobbyTopBar(s: RaceUiState, vm: RaceViewModel, k: Float) = Row(
                 .border((1 * k).dp, Color.White.copy(alpha = .25f), RoundedCornerShape(50))
                 .clickable { vm.editProfile() }
                 .padding(horizontal = (16 * k).dp, vertical = (8 * k).dp),
-        ) { SoftLabel("SWITCH RUNNER", Color.White, k, 12f) }
+        ) { SoftLabel(str(R.string.lobby_switch_runner), Color.White, k, 12f) }
     }
 
     Spacer(Modifier.width((20 * k).dp))
-    StatusDot("RACE SERVER · " + if (s.lobbyOnline) "ONLINE" else "OFFLINE", s.lobbyOnline, k)
+    StatusDot(str(R.string.race_server) + " · " + str(if (s.lobbyOnline) R.string.online else R.string.offline), s.lobbyOnline, k)
 
     Spacer(Modifier.width((20 * k).dp))
     // 離開程式按鈕
@@ -4182,7 +4330,7 @@ private fun LobbyTopBar(s: RaceUiState, vm: RaceViewModel, k: Float) = Row(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("⏻", color = Coral, fontSize = (13 * k).sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.width((6 * k).dp))
-            SoftLabel("EXIT APP", Coral, k, 12f)
+            SoftLabel(str(R.string.exit_app), Coral, k, 12f)
         }
     }
 }
@@ -4246,7 +4394,7 @@ private fun BoxScope.ExitAppConfirmDialog(
                         )
                         Spacer(Modifier.width((8 * k).dp))
                         Text(
-                            text = "SYSTEM POWER CONTROL",
+                            text = str(R.string.exit_header),
                             color = Coral,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.Bold,
@@ -4262,7 +4410,7 @@ private fun BoxScope.ExitAppConfirmDialog(
                             .padding(horizontal = (8 * k).dp, vertical = (3 * k).dp),
                     ) {
                         Text(
-                            text = "TERMINATE APP",
+                            text = str(R.string.exit_terminate),
                             color = Coral,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.ExtraBold,
@@ -4283,7 +4431,7 @@ private fun BoxScope.ExitAppConfirmDialog(
                         Spacer(Modifier.width((14 * k).dp))
                         Column {
                             Text(
-                                text = "EXIT FITRACE LIVE?",
+                                text = str(R.string.exit_title),
                                 color = Color.White,
                                 fontFamily = Grotesk,
                                 fontWeight = FontWeight.Bold,
@@ -4292,7 +4440,7 @@ private fun BoxScope.ExitAppConfirmDialog(
                             )
                             Spacer(Modifier.height((2 * k).dp))
                             Text(
-                                text = "確定要離開並關閉 FitRace 應用程式嗎？",
+                                text = str(R.string.exit_confirm),
                                 color = Label,
                                 fontFamily = Grotesk,
                                 fontSize = (13 * k).sp,
@@ -4310,7 +4458,7 @@ private fun BoxScope.ExitAppConfirmDialog(
                             .padding((14 * k).dp),
                     ) {
                         Text(
-                            text = "• 跑步機 AIDL 服務將安全斷開連接\n• 即時連線與後台排程輪詢將安全關閉\n• 再次點擊桌面圖示即可重新啟動程式",
+                            text = str(R.string.exit_details),
                             color = Color.White.copy(alpha = 0.75f),
                             fontFamily = Grotesk,
                             fontSize = (12 * k).sp,
@@ -4340,7 +4488,7 @@ private fun BoxScope.ExitAppConfirmDialog(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "CANCEL · 取消",
+                            text = str(R.string.cancel),
                             color = Color.White,
                             fontFamily = Grotesk,
                             fontWeight = FontWeight.SemiBold,
@@ -4363,7 +4511,7 @@ private fun BoxScope.ExitAppConfirmDialog(
                             Text("⏻", color = Carbon, fontSize = (14 * k).sp, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.width((6 * k).dp))
                             Text(
-                                text = "EXIT APP · 關閉應用",
+                                text = str(R.string.exit_app),
                                 color = Carbon,
                                 fontFamily = Grotesk,
                                 fontWeight = FontWeight.ExtraBold,
@@ -4409,47 +4557,47 @@ private fun RoomCard(r: RoomInfo, serverNow: Long, k: Float, onJoin: () -> Unit)
 
         when (r.status) {
             "OPEN" -> {
-                SoftLabel("DISTANCE TARGET", Label, k, 12f)
+                SoftLabel(str(R.string.lobby_distance_target), Label, k, 12f)
                 BigDistance(r.raceDistanceM, Color.White, k)
                 Spacer(Modifier.height((12 * k).dp))
                 // 顯示參賽人數與容量
                 if (r.capacity != null) {
-                    InfoBox("ATHLETES ENTERED", "${r.runnerCount} / ${r.capacity}", Cyan, k)
+                    InfoBox(str(R.string.lobby_entered), "${r.runnerCount} / ${r.capacity}", Cyan, k)
                     Spacer(Modifier.height((10 * k).dp))
                     CapacityBar(r.runnerCount, r.capacity, k)
                 } else {
-                    InfoBox("ATHLETES ENTERED", "${r.runnerCount}", Cyan, k)
+                    InfoBox(str(R.string.lobby_entered), "${r.runnerCount}", Cyan, k)
                 }
                 // 自動發令倒計時
                 if (r.autoStartAtServerTime != null) {
                     Spacer(Modifier.height((10 * k).dp))
                     val secRemain = ((r.autoStartAtServerTime - serverNow + 999) / 1000).coerceAtLeast(0)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        SoftLabel("AUTO START IN ", Label, k, 12f)
+                        SoftLabel(str(R.string.lobby_auto_start_in), Label, k, 12f)
                         Glow("${secRemain / 60}:${"%02d".format(secRemain % 60)}", Gold, k, 16f)
                     }
                 }
             }
             "STARTING" -> {
                 val secs = r.startAtServerTime?.let { ((it - serverNow + 999) / 1000).coerceAtLeast(0) } ?: 0
-                HighlightBox(accent, "LAUNCH SEQUENCE", if (secs > 0) "T-$secs" else "GO", "SECONDS TO START", k)
+                HighlightBox(accent, str(R.string.lobby_launch), if (secs > 0) "T-$secs" else "GO", str(R.string.lobby_seconds_to_start), k)
                 Spacer(Modifier.height((14 * k).dp))
                 DistanceAndField(r, accent, k)
             }
             "RUNNING" -> {
                 val elapsed = r.startAtServerTime?.let { max(0L, serverNow - it) } ?: 0L
                 HighlightBox(
-                    accent, "ELAPSED TIME",
+                    accent, str(R.string.lobby_elapsed),
                     "%02d:%02d".format(elapsed / 60000, (elapsed % 60000) / 1000), null, k,
                 )
                 Spacer(Modifier.height((14 * k).dp))
                 DistanceAndField(r, accent, k)
             }
             else -> {
-                SoftLabel("STAGE DISTANCE", Label, k, 12f)
+                SoftLabel(str(R.string.lobby_stage_distance), Label, k, 12f)
                 BigDistance(r.raceDistanceM, Muted, k)
                 Spacer(Modifier.height((12 * k).dp))
-                InfoBox("FIELD", "${r.runnerCount} · ALL FINISHED", Muted, k)
+                InfoBox(str(R.string.lobby_field), str(R.string.lobby_all_finished_fmt, r.runnerCount), Muted, k)
             }
         }
 
@@ -4458,18 +4606,18 @@ private fun RoomCard(r: RoomInfo, serverNow: Long, k: Float, onJoin: () -> Unit)
             r.status != "OPEN" -> {
                 LockedBox(
                     when (r.status) {
-                        "STARTING" -> "COUNTDOWN IN PROGRESS\nENTRY CLOSED"
-                        "RUNNING" -> "RACE IN PROGRESS\nENTRY CLOSED"
-                        else -> "RACE FINISHED"
+                        "STARTING" -> str(R.string.lobby_locked_starting)
+                        "RUNNING" -> str(R.string.lobby_locked_running)
+                        else -> str(R.string.lobby_race_finished)
                     },
                     accent, k,
                 )
             }
             roomFull -> {
-                LockedBox("ROOM FULL", Muted, k)
+                LockedBox(str(R.string.room_full), Muted, k)
             }
             else -> {
-                PrimaryPill("JOIN RACE", k, onJoin)
+                PrimaryPill(str(R.string.lobby_join), k, onJoin)
             }
         }
     }
@@ -4539,11 +4687,11 @@ private fun HighlightBox(accent: Color, label: String, value: String, sub: Strin
 @Composable
 private fun DistanceAndField(r: RoomInfo, accent: Color, k: Float) = Row(Modifier.fillMaxWidth()) {
     Column(Modifier.weight(1f)) {
-        SoftLabel("DISTANCE", Label, k, 11f)
+        SoftLabel(str(R.string.lobby_distance), Label, k, 11f)
         Glow("%,d m".format(r.raceDistanceM.roundToInt()), Color.White, k, 22f, glow = false)
     }
     Column(horizontalAlignment = Alignment.End) {
-        SoftLabel("ATHLETES", Label, k, 11f)
+        SoftLabel(str(R.string.lobby_athletes), Label, k, 11f)
         Glow("${r.runnerCount}", accent, k, 22f)
     }
 }
@@ -4631,18 +4779,18 @@ private fun LobbyFooter(s: RaceUiState, rooms: List<RoomInfo>, k: Float) = Row(
     )
     Spacer(Modifier.width((10 * k).dp))
     SoftLabel(
-        if (rooms.isEmpty()) "NO RACES YET — WAITING FOR THE ORGANIZER TO OPEN A HEAT"
-        else "${rooms.size} RACES · $open OPEN FOR ENTRY",
+        if (rooms.isEmpty()) str(R.string.lobby_no_races)
+        else str(R.string.lobby_footer_fmt, rooms.size, open),
         Label, k, 13f,
     )
     Spacer(Modifier.weight(1f))
     SoftLabel(
-        "TREADMILL LINK: " + if (s.treadmillConnected) beltStatusText(s.beltStatus) else "OFFLINE",
+        str(R.string.treadmill_link) + " " + if (s.treadmillConnected) beltStatusText(s.beltStatus) else str(R.string.offline),
         if (s.treadmillConnected) Label else Coral, k, 13f,
     )
     Box(
         Modifier.padding(horizontal = (16 * k).dp).width((1 * k).dp).height((18 * k).dp)
             .background(Color.White.copy(alpha = .18f))
     )
-    SoftLabel("AUTO-REFRESH 2.0S", Cyan.copy(alpha = .85f), k, 13f)
+    SoftLabel(str(R.string.lobby_auto_refresh), Cyan.copy(alpha = .85f), k, 13f)
 }

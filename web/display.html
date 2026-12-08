@@ -174,6 +174,13 @@
   .row.lead.done .fill { background: linear-gradient(90deg, var(--gold-deep), var(--gold)); box-shadow: 0 0 14px rgba(255,215,0,.5); }
   .row.wait { opacity: .62; }
 
+  /* 讚：讚數顯示在進度標題旁；有人被讚時數字彈一下、整列亮一下 */
+  .likes { display: none; color: var(--cyan); font-weight: 700; font-size: clamp(11px, 1.05vw, 18px); white-space: nowrap; }
+  .likes.on { display: inline-block; }
+  .likes.pop { animation: likePop .7s ease-out; }
+  @keyframes likePop { 0% { transform: scale(1); } 30% { transform: scale(1.9); } 100% { transform: scale(1); } }
+  .row.liked { box-shadow: 0 0 0 2px var(--cyan), 0 0 30px rgba(0,240,255,.55); }
+
   /* ───────── 待機畫面（自動跟隨模式、場上沒有比賽時） ───────── */
   #idle { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: clamp(18px, 2.4vw, 44px); }
   #idle[hidden] { display: none; }
@@ -223,14 +230,23 @@
 </header>
 <div class="rule"></div>
 
-<div id="board"><div id="empty">等待選手加入…</div></div>
+<div id="board"><div id="empty" data-zh="等待選手加入…">Waiting for runners…</div></div>
 <div id="idle" hidden>
-  <section><h2 class="lbl">Next races</h2><div id="nextRaces"></div></section>
-  <section><h2 class="lbl">Today's best</h2><div id="todayBest"></div></section>
+  <section><h2 class="lbl" data-zh="開放中的比賽">Next races</h2><div id="nextRaces"></div></section>
+  <section><h2 class="lbl" data-zh="今日最佳">Today's best</h2><div id="todayBest"></div></section>
 </div>
 <div id="flash"></div>
 
 <script>
+// 介面語言：網址加 ?lang=zh 或 ?lang=en 指定，否則跟隨瀏覽器語言。
+// ponytail: 只有中英兩種，譯文直接寫在使用處（t(英, 中)、data-zh）；要加第三種語言時再改成對照表
+const ZH = (new URLSearchParams(location.search).get("lang") || navigator.language).toLowerCase().startsWith("zh");
+const t = (en, zh) => (ZH ? zh : en);
+document.documentElement.lang = ZH ? "zh-Hant" : "en";
+if (ZH) {
+  document.querySelectorAll("[data-zh]").forEach((e) => { e.textContent = e.dataset.zh; });
+  document.querySelectorAll("[data-zh-placeholder]").forEach((e) => { e.placeholder = e.dataset.zhPlaceholder; });
+}
 const params = new URLSearchParams(location.search);
 // ?room=R0001 釘住單一房間；不帶參數就自動跟隨場上的比賽，沒有比賽時顯示待機畫面
 const pinned = params.get("room");
@@ -320,9 +336,9 @@ function follow(info) {
   clockEl.classList.remove("count");
   board.hidden = !room;
   idleEl.hidden = !!room;
-  document.getElementById("roomLabel").textContent = room ? room.replace(/_/g, " ") : "STANDBY";
+  document.getElementById("roomLabel").textContent = room ? room.replace(/_/g, " ") : t("STANDBY", "待機");
   if (info?.raceDistanceMeters) raceDistance = info.raceDistanceMeters;
-  titleEl.textContent = room ? raceTitle() : "Step on any treadmill to race";
+  titleEl.textContent = room ? raceTitle() : t("Step on any treadmill to race", "踏上任一台跑步機即可參賽");
   if (room) connect();
   else loadBest();
 }
@@ -366,9 +382,9 @@ function renderNext(open) {
     const card = el("div", "card");
     const h = el("h3");
     h.append(el("span", "", distLabel(r.raceDistanceMeters)), r.title);
-    card.append(h, el("p", "", `Open · ${r.capacity} lanes · join on any treadmill`));
+    card.append(h, el("p", "", t(`Open · ${r.capacity} lanes · join on any treadmill`, `開放報名 · ${r.capacity} 個名額 · 任一台跑步機即可加入`)));
     return card;
-  }) : [note("No races open right now")]));
+  }) : [note(t("No races open right now", "目前沒有開放的比賽"))]));
 }
 
 // 今日最佳：「今天」以看板所在時區的零點為界
@@ -387,7 +403,7 @@ async function loadBest() {
         return row;
       }));
       return card;
-    }) : [note("No finishers yet today — be the first")]));
+    }) : [note(t("No finishers yet today — be the first", "今天還沒有人完賽，來當第一個"))]));
   } catch {}
 }
 
@@ -403,13 +419,16 @@ function handle(msg) {
     raceDistance = msg.raceDistanceMeters;
     closedAt = null;
     titleEl.textContent = raceTitle();
-    for (const row of rows.values()) row.ptitle.textContent = `${distLabel()} Track Progress`;
+    for (const row of rows.values()) row.ptitle.textContent = trackTitle();
     // 重連或中途加入時已經開賽了，別補放一次倒數與 GO
     lastCount = Date.now() + offsetMs >= startAt ? 0 : null;
   } else if (msg.type === "RACE_CLOSED") {
     closedAt = msg.closedAtServerTime;
   } else if (msg.type === "LEADERBOARD_UPDATE") {
     render(msg.rankings);
+  } else if (msg.type === "LIKE") {
+    const row = rows.get(msg.toRunnerId);
+    if (row) celebrateLike(row, msg.likes);
   }
 }
 
@@ -453,13 +472,14 @@ function render(rankings) {
     const pct = Math.max(0, Math.min(1, r.progressPercent));
     row.fill.style.transform = `scaleX(${pct})`;
     row.pct.textContent = `(${Math.round(pct * 100)}%)`;
+    showLikes(row, r.likes);
     row.meters.innerHTML =
       `${Math.round(Math.min(r.distance, raceDistance)).toLocaleString()}m <span>/ ${raceDistance.toLocaleString()}m</span>`;
 
     const done = r.status === "FINISHED";
     const dnf = r.status === "DNF";
-    row.pace.textContent = dnf ? "DNF" : done ? fmtClock(r.finishTimeMs - startAt, true) : fmtPace(r.pace);
-    row.paceUnit.textContent = dnf ? "" : done ? "total" : "/km";
+    row.pace.textContent = dnf ? t("DNF", "未完賽") : done ? fmtClock(r.finishTimeMs - startAt, true) : fmtPace(r.pace);
+    row.paceUnit.textContent = dnf ? "" : done ? t("total", "總時間") : "/km";
     row.gapLead.textContent = fmtGap(r.gapToLeaderMs);
     row.gapAhead.textContent = fmtGap(r.gapToAheadMs);
 
@@ -468,7 +488,7 @@ function render(rankings) {
     row.speed.textContent = r.speedKmh.toFixed(1);
 
     row.el.className = "row" + (lead ? " lead" : "") + (done || dnf ? " done" : "")
-      + (r.status === "WAITING" ? " wait" : "");
+      + (r.status === "WAITING" ? " wait" : "") + (row.liked ? " liked" : "");
   }
 
   // 榜單沒帶到的選手就移除。掉線選手伺服器仍會回報（凍結在榜上），
@@ -478,6 +498,25 @@ function render(rankings) {
     if (!present.has(id)) { row.el.remove(); rows.delete(id); }
   }
   board.style.height = `${Math.max(0, y - GAP)}px`;
+}
+
+const showLikes = (row, n) => {
+  row.likes.textContent = `👍 ${n || 0}`;
+  row.likes.classList.toggle("on", n > 0);
+};
+
+// 有人被讚：不等下一筆榜單，立刻更新數字並播一次動畫
+function celebrateLike(row, likes) {
+  showLikes(row, likes);
+  for (const [el, cls] of [[row.likes, "pop"], [row.el, "liked"]]) {
+    el.classList.remove(cls);
+    void el.offsetWidth; // 強制重排，連續被讚時動畫才會重播
+    el.classList.add(cls);
+  }
+  // render() 每筆榜單都會重設整列的 class，用旗標讓亮起的效果撐過去
+  row.liked = true;
+  clearTimeout(row.likeTimer);
+  row.likeTimer = setTimeout(() => { row.liked = false; row.el.classList.remove("liked"); }, 700);
 }
 
 function makeRow() {
@@ -492,26 +531,26 @@ function makeRow() {
       <text class="shieldNum" x="36" y="40" text-anchor="middle" dominant-baseline="middle"
             fill="#FFF8E1" font-family="Space Grotesk, sans-serif" font-size="26" font-weight="700">01</text>
     </svg>
-    <div class="rankcol"><div class="lbl">Rank</div><div class="n"></div></div>
+    <div class="rankcol"><div class="lbl">${t("Rank", "名次")}</div><div class="n"></div></div>
     <div class="avatar"></div>
     <div class="prog">
       <div class="flag"></div>
       <div class="prog-head">
-        <div class="left"><span class="ptitle">${distLabel()} Track Progress</span><span class="pct"></span></div>
+        <div class="left"><span class="ptitle">${trackTitle()}</span><span class="pct"></span><span class="likes"></span></div>
         <div class="meters"></div>
       </div>
       <div class="track"><div class="fill"></div></div>
     </div>
     <div class="vline"></div>
     <div class="pacecol">
-      <div class="lbl">Pace</div>
+      <div class="lbl">${t("Pace", "配速")}</div>
       <div class="v"><b class="pace"></b><i class="paceUnit">/km</i></div>
     </div>
     <div class="vline"></div>
     <div class="splitcol">
-      <div class="lbl">Split</div>
-      <div class="grow"><span class="lbl">Gap</span><span class="g gapLead"></span></div>
-      <div class="grow"><span class="lbl">Gap</span><span class="g gapAhead"></span></div>
+      <div class="lbl">${t("Split", "分段")}</div>
+      <div class="grow"><span class="lbl">${t("Gap", "差距")}</span><span class="g gapLead"></span></div>
+      <div class="grow"><span class="lbl">${t("Gap", "差距")}</span><span class="g gapAhead"></span></div>
     </div>
     <div class="gauge">
       <svg viewBox="0 0 100 100">
@@ -525,14 +564,15 @@ function makeRow() {
   const q = (s) => el.querySelector(s);
   return {
     el, ptitle: q(".ptitle"), num: q(".rankcol .n"), shieldNum: q(".shieldNum"), avatar: q(".avatar"), flag: q(".flag"),
-    pct: q(".pct"), meters: q(".meters"), fill: q(".fill"), pace: q(".pace"), paceUnit: q(".paceUnit"),
+    pct: q(".pct"), likes: q(".likes"), meters: q(".meters"), fill: q(".fill"), pace: q(".pace"), paceUnit: q(".paceUnit"),
     gapLead: q(".gapLead"), gapAhead: q(".gapAhead"), arc: q(".arc"), speed: q(".speed"),
   };
 }
 
 // 5000 → "5KM"，400 → "400M"
 const distLabel = (m = raceDistance) => (m >= 1000 && m % 1000 === 0 ? `${m / 1000}KM` : `${m}M`);
-const raceTitle = () => `World Championship — ${distLabel()} Treadmill Challenge`;
+const raceTitle = () => t(`World Championship — ${distLabel()} Treadmill Challenge`, `世界錦標賽 — ${distLabel()} 跑步機挑戰賽`);
+const trackTitle = () => t(`${distLabel()} Track Progress`, `${distLabel()} 賽道進度`);
 
 const initials = (n) => n.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 

@@ -303,19 +303,19 @@
 </head>
 <body>
 <div class="header-bar">
-  <h1>FitRace Race Control</h1>
-  <a href="/display" target="_blank" style="margin-left: auto; margin-right: 8px; text-decoration: none;"><button style="cursor: pointer;">Big screen (auto) ↗</button></a>
-  <button onclick="changeKey()">Change key</button>
+  <h1 data-zh="FitRace 賽事控制台">FitRace Race Control</h1>
+  <a href="/display" target="_blank" style="margin-left: auto; margin-right: 8px; text-decoration: none;"><button style="cursor: pointer;" data-zh="大螢幕（自動）↗">Big screen (auto) ↗</button></a>
+  <button onclick="changeKey()" data-zh="更換金鑰">Change key</button>
 </div>
 
 <div class="section">
-  <h2>Create Race</h2>
+  <h2 data-zh="建立單場比賽">Create Race</h2>
   <div class="form-group">
-    <label>Title</label>
-    <input type="text" id="createTitle" placeholder="Race title">
+    <label data-zh="名稱">Title</label>
+    <input type="text" id="createTitle" placeholder="Race title" data-zh-placeholder="比賽名稱">
   </div>
   <div class="form-group">
-    <label>Distance</label>
+    <label data-zh="距離（公尺）">Distance</label>
     <div style="display: flex; gap: 8px; margin-bottom: 8px;">
       <input type="number" id="createDistance" placeholder="5000" value="5000" style="flex: 1;">
     </div>
@@ -326,61 +326,73 @@
     </div>
   </div>
   <div class="form-group">
-    <label>Capacity (default 10)</label>
+    <label data-zh="人數上限（預設 10）">Capacity (default 10)</label>
     <input type="number" id="createCapacity" placeholder="10">
   </div>
   <div class="form-group">
-    <label>Cutoff (minutes, optional)</label>
+    <label data-zh="關門時間（分鐘，可不填）">Cutoff (minutes, optional)</label>
     <input type="text" id="createCutoff" placeholder="auto">
   </div>
-  <button class="primary" onclick="createRace()" style="width: 100%;">Create Race</button>
+  <button class="primary" onclick="createRace()" style="width: 100%;" data-zh="建立比賽">Create Race</button>
 </div>
 
 <div class="section">
-  <h2>Auto Rules</h2>
-  <p class="rules-note">Each rule keeps one open race, so nobody has to create races by hand. The start countdown (waitSeconds) begins once minRunners have joined; when it ends, whoever is in runs. A full race starts immediately. Deleting a rule cancels its open race.</p>
+  <h2 data-zh="自動規則">Auto Rules</h2>
+  <p class="rules-note" data-zh="每條規則會常駐一場開放報名的比賽，不需要手動開房。報名人數達到「最少人數」後開始倒數「等待秒數」，倒數結束有幾個人就幾個人跑；額滿則立即起跑。刪除規則會一併取消它名下還在等人的比賽。">Each rule keeps one open race, so nobody has to create races by hand. The start countdown (waitSeconds) begins once minRunners have joined; when it ends, whoever is in runs. A full race starts immediately. Deleting a rule cancels its open race.</p>
 
   <div style="margin-bottom: 20px;">
-    <h3>Add Rule</h3>
+    <h3 data-zh="新增規則">Add Rule</h3>
     <div class="form-group">
-      <label>Title</label>
-      <input type="text" id="ruleTitle" placeholder="Rule title">
+      <label data-zh="名稱">Title</label>
+      <input type="text" id="ruleTitle" placeholder="Rule title" data-zh-placeholder="規則名稱（會顯示在選手大廳）">
     </div>
     <div class="form-group">
-      <label>Distance (m)</label>
+      <label data-zh="距離（公尺）">Distance (m)</label>
       <input type="number" id="ruleDistance" placeholder="5000" value="5000">
     </div>
     <div class="form-group">
-      <label>Capacity (default 10)</label>
+      <label data-zh="人數上限（預設 10）">Capacity (default 10)</label>
       <input type="number" id="ruleCapacity" placeholder="10">
     </div>
     <div class="form-group">
-      <label>Cutoff (minutes, optional)</label>
+      <label data-zh="關門時間（分鐘，可不填）">Cutoff (minutes, optional)</label>
       <input type="text" id="ruleCutoff" placeholder="auto">
     </div>
     <div class="form-group">
-      <label>Min runners (default 1)</label>
+      <label data-zh="最少人數（預設 1）">Min runners (default 1)</label>
       <input type="number" id="ruleMinRunners" placeholder="1" value="1">
     </div>
     <div class="form-group">
-      <label>Wait seconds (default 60)</label>
+      <label data-zh="等待秒數（預設 60）">Wait seconds (default 60)</label>
       <input type="number" id="ruleWait" placeholder="60" value="60">
     </div>
-    <button class="primary" onclick="addRule()" style="width: 100%;">Add Rule</button>
+    <button class="primary" onclick="addRule()" style="width: 100%;" data-zh="新增規則">Add Rule</button>
   </div>
 
   <div>
-    <h3 style="margin-bottom: 12px;">Existing Rules</h3>
+    <h3 style="margin-bottom: 12px;" data-zh="現有規則">Existing Rules</h3>
     <div id="rulesList"></div>
   </div>
 </div>
 
 <div class="section">
-  <h2>Rooms</h2>
-  <div id="roomsList" class="empty-state">Loading rooms...</div>
+  <h2 data-zh="比賽">Rooms</h2>
+  <div id="roomsList" class="empty-state" data-zh="載入中…">Loading rooms...</div>
 </div>
 
 <script>
+// 介面語言：網址加 ?lang=zh 或 ?lang=en 指定，否則跟隨瀏覽器語言。
+// ponytail: 只有中英兩種，譯文直接寫在使用處（t(英, 中)、data-zh）；要加第三種語言時再改成對照表
+const ZH = (new URLSearchParams(location.search).get("lang") || navigator.language).toLowerCase().startsWith("zh");
+const t = (en, zh) => (ZH ? zh : en);
+document.documentElement.lang = ZH ? "zh-Hant" : "en";
+if (ZH) {
+  document.querySelectorAll("[data-zh]").forEach((e) => { e.textContent = e.dataset.zh; });
+  document.querySelectorAll("[data-zh-placeholder]").forEach((e) => { e.placeholder = e.dataset.zhPlaceholder; });
+}
+// 伺服器回傳的狀態代碼換成給人看的文字
+const STATUS_ZH = { OPEN: "開放報名", STARTING: "倒數中", RUNNING: "進行中", FINISHED: "已結束", WAITING: "等待中", DNF: "未完賽" };
+const statusText = (s) => (ZH && STATUS_ZH[s]) || s;
   // 選手姓名、國碼都是選手端自填的，一律視為不可信；連引號也要跳脫，放進屬性才安全
   const escape = (str) =>
     String(str ?? "").replace(/[&<>"']/g, (c) =>
@@ -403,7 +415,7 @@
   }
 
   function changeKey() {
-    const key = prompt("Enter admin key:");
+    const key = prompt(t("Enter admin key:", "請輸入管理金鑰："));
     if (key !== null) {
       adminKey = key;
       setKeyStorage(key);
@@ -437,7 +449,7 @@
       // 204（結束、取消、刪除）沒有 body，直接 res.json() 會丟錯，讓成功的操作顯示成失敗
       const data = res.status === 204 ? {} : await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast(`Error: ${data.error || res.statusText}`);
+        toast(`${t("Error", "錯誤")}: ${data.error || res.statusText}`);
         throw new Error(data.error);
       }
       return data;
@@ -458,7 +470,7 @@
     const cutoff = document.getElementById("createCutoff").value.trim();
 
     if (!title) {
-      toast("Title required");
+      toast(t("Title required", "請輸入名稱"));
       return;
     }
 
@@ -484,7 +496,7 @@
     const wait = parseInt(document.getElementById("ruleWait").value) || 60;
 
     if (!title) {
-      toast("Title required");
+      toast(t("Title required", "請輸入名稱"));
       return;
     }
 
@@ -502,7 +514,7 @@
   }
 
   async function deleteRule(ruleId) {
-    if (!confirm("Delete rule?")) return;
+    if (!confirm(t("Delete rule?", "刪除這條規則？它名下還在等人的比賽會一併取消。"))) return;
     try {
       await api("DELETE", `/admin/rules/${ruleId}`);
       load();
@@ -518,10 +530,10 @@
   function formatTimeInfo(status, startAt, cutoffMs, closedAt, serverTime) {
     const now = serverTime;
     if (status === "OPEN") {
-      if (closedAt === null) return "Open";
+      if (closedAt === null) return t("Open", "開放報名");
       const waitMs = closedAt - now;
       const remain = Math.max(0, waitMs);
-      return `auto start in ${formatTime(remain)}`;
+      return t(`auto start in ${formatTime(remain)}`, `${formatTime(remain)} 後自動起跑`);
     }
     if (status === "STARTING") {
       const remain = Math.max(0, startAt - now);
@@ -531,10 +543,10 @@
       const elapsed = now - startAt;
       const cutoffEnd = startAt + cutoffMs;
       const cutoffRemain = Math.max(0, cutoffEnd - now);
-      return `${formatTime(elapsed)} / cutoff ${formatTime(cutoffRemain)}`;
+      return `${formatTime(elapsed)} / ${t("cutoff", "關門")} ${formatTime(cutoffRemain)}`;
     }
     if (status === "FINISHED") {
-      return "Closed";
+      return t("Closed", "已結束");
     }
     return "—";
   }
@@ -546,7 +558,7 @@
 
       const rooms = data.rooms || [];
       if (rooms.length === 0) {
-        document.getElementById("roomsList").innerHTML = '<div class="empty-state">No rooms</div>';
+        document.getElementById("roomsList").innerHTML = `<div class="empty-state">${t("No rooms", "沒有比賽")}</div>`;
       } else {
         document.getElementById("roomsList").innerHTML = rooms.map(room => `
           <div class="room-card">
@@ -558,21 +570,21 @@
                 </div>
               </div>
               <div class="room-badge badge-${room.status.toLowerCase()}">
-                ${escape(room.status)}
+                ${escape(statusText(room.status))}
               </div>
             </div>
 
             <div class="room-info">
               <div class="info-item">
-                <span class="info-label">Distance</span>
+                <span class="info-label">${t("Distance", "距離")}</span>
                 <span class="info-value">${room.raceDistanceMeters.toLocaleString()}m</span>
               </div>
               <div class="info-item">
-                <span class="info-label">Entrants</span>
+                <span class="info-label">${t("Entrants", "報名人數")}</span>
                 <span class="info-value">${room.runnerCount}${room.capacity ? ' / ' + room.capacity : ''}</span>
               </div>
               <div class="info-item">
-                <span class="info-label">Time</span>
+                <span class="info-label">${t("Time", "時間")}</span>
                 <span class="info-value">${escape(formatTimeInfo(room.status, room.startAtServerTime, room.cutoffMs, room.autoStartAtServerTime, serverTime))}</span>
               </div>
             </div>
@@ -585,7 +597,7 @@
                     <div class="entrant-name">${escape(e.name)}</div>
                     <div class="entrant-dist">${e.distance.toLocaleString()}m</div>
                     <div class="entrant-status ${e.status === 'FINISHED' ? 'status-finished' : e.status === 'DNF' ? 'status-dnf' : e.status === 'RUNNING' ? 'status-running' : ''}">
-                      ${e.status === 'FINISHED' && e.finishTimeMs !== null ? formatTime(e.finishTimeMs) : escape(e.status)}
+                      ${e.status === 'FINISHED' && e.finishTimeMs !== null ? formatTime(e.finishTimeMs - room.startAtServerTime) : escape(statusText(e.status))}
                     </div>
                   </div>
                 `).join('')}
@@ -594,19 +606,19 @@
 
             <div class="room-actions">
               ${room.status === 'OPEN' ? `
-                <button class="primary" onclick="startRoom('${room.roomId}')" ${room.runnerCount === 0 ? 'disabled' : ''}>START</button>
+                <button class="primary" onclick="startRoom('${room.roomId}')" ${room.runnerCount === 0 ? 'disabled' : ''}>${t("START", "發令")}</button>
               ` : ''}
               ${(room.status === 'STARTING' || room.status === 'RUNNING') ? `
-                <button class="danger" onclick="endRoom('${room.roomId}')">END NOW</button>
+                <button class="danger" onclick="endRoom('${room.roomId}')">${t("END NOW", "立即結束")}</button>
               ` : ''}
               ${room.status === 'OPEN' ? `
-                <button class="danger" onclick="cancelRoom('${room.roomId}')">CANCEL</button>
+                <button class="danger" onclick="cancelRoom('${room.roomId}')">${t("CANCEL", "取消")}</button>
               ` : ''}
               ${room.status === 'FINISHED' ? `
-                <button class="danger" onclick="deleteRoom('${room.roomId}')">REMOVE</button>
+                <button class="danger" onclick="deleteRoom('${room.roomId}')">${t("REMOVE", "移除")}</button>
               ` : ''}
               <a href="/display?room=${encodeURIComponent(room.roomId)}" target="_blank" style="text-decoration: none;">
-                <button style="cursor: pointer;">Big screen ↗</button>
+                <button style="cursor: pointer;">${t("Big screen ↗", "大螢幕 ↗")}</button>
               </a>
             </div>
           </div>
@@ -617,7 +629,7 @@
       const rulesData = await api("GET", "/admin/rules");
       const rules = rulesData?.rules || [];
       if (rules.length === 0) {
-        document.getElementById("rulesList").innerHTML = '<div style="color: var(--muted); font-size: 12px;">No rules</div>';
+        document.getElementById("rulesList").innerHTML = `<div style="color: var(--muted); font-size: 12px;">${t("No rules", "沒有規則")}</div>`;
       } else {
         document.getElementById("rulesList").innerHTML = rules.map(rule => `
           <div class="room-card" style="padding: 12px; margin-bottom: 8px;">
@@ -625,10 +637,10 @@
               <div>
                 <div style="font-weight: 600; font-size: 13px;">${escape(rule.title)}</div>
                 <div style="font-size: 11px; color: var(--muted); font-family: JetBrains Mono; margin-top: 2px;">
-                  ${rule.distanceM}m / min${rule.minRunners} / wait${rule.waitSeconds}s${rule.capacity ? ' / cap' + rule.capacity : ''}
+                  ${t(`${rule.distanceM}m / min${rule.minRunners} / wait${rule.waitSeconds}s / cap${rule.capacity}`, `${rule.distanceM} 公尺 / 最少 ${rule.minRunners} 人 / 等 ${rule.waitSeconds} 秒 / 上限 ${rule.capacity} 人`)}
                 </div>
               </div>
-              <button class="danger" onclick="deleteRule('${rule.ruleId}')" style="font-size: 11px;">Delete</button>
+              <button class="danger" onclick="deleteRule('${rule.ruleId}')" style="font-size: 11px;">${t("Delete", "刪除")}</button>
             </div>
           </div>
         `).join('');
@@ -644,7 +656,7 @@
   }
 
   async function endRoom(roomId) {
-    if (!confirm("End race?")) return;
+    if (!confirm(t("End race?", "立即結束這場比賽？未完賽的選手會記為未完賽。"))) return;
     try {
       await api("POST", `/admin/rooms/${roomId}/end`);
       load();
@@ -652,7 +664,7 @@
   }
 
   async function cancelRoom(roomId) {
-    if (!confirm("Cancel race?")) return;
+    if (!confirm(t("Cancel race?", "取消這場比賽？"))) return;
     try {
       await api("DELETE", `/admin/rooms/${roomId}`);
       load();
@@ -660,7 +672,7 @@
   }
 
   async function deleteRoom(roomId) {
-    if (!confirm("Remove race?")) return;
+    if (!confirm(t("Remove race?", "移除這場比賽？成績已存檔，不受影響。"))) return;
     try {
       await api("DELETE", `/admin/rooms/${roomId}`);
       load();

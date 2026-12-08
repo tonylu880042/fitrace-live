@@ -58,6 +58,9 @@ struct Room {
     auto_start_at_ms: Option<i64>,
     rule_id: Option<String>,
     finish_countdown_cutoff_ms: Option<i64>,
+    /// (送出者, 對象) → 上次按讚時間。放在房間而非連線上，重連也不會重置冷卻。
+    #[serde(skip)]
+    liked_at: HashMap<(String, String), i64>,
 }
 
 fn room_channel() -> broadcast::Sender<String> {
@@ -520,6 +523,7 @@ async fn issue_token(
                     pr5k: req.pr5k.clone(),
                     target_pace: req.target_pace.clone(),
                     vo2_max: req.vo2_max,
+                    likes: 0,
                 },
             );
             let joined_msg = ServerMsg::RunnerJoined {
@@ -1016,6 +1020,42 @@ async fn handle_socket(sock: WebSocket, st: Arc<AppState>, room_id: String, runn
                             }
                         }
                     }
+                    Ok(ClientMsg::Like { to_runner_id }) => {
+                        // 信任邊界：只有選手能按，對象必須是同一場的另一位選手
+                        if role != Role::Runner {
+                            continue;
+                        }
+                        let now = now_ms();
+                        let mut rooms = st.rooms.lock().unwrap();
+                        let Some(room) = rooms.get_mut(&room_id) else {
+                            continue;
+                        };
+                        let key = (runner_id.clone(), to_runner_id.clone());
+                        if !like_allowed(&runner_id, &to_runner_id, room.start_at_ms, room.liked_at.get(&key).copied(), now) {
+                            continue;
+                        }
+                        let Some((from_name, from_avatar_url)) =
+                            room.runners.get(&runner_id).map(|r| (r.name.clone(), r.avatar_url.clone()))
+                        else {
+                            continue;
+                        };
+                        let Some(target) = room.runners.get_mut(&to_runner_id) else {
+                            continue;
+                        };
+                        target.likes += 1;
+                        let likes = target.likes;
+                        room.liked_at.insert(key, now);
+                        let msg = ServerMsg::Like {
+                            room_id: room_id.clone(),
+                            from_runner_id: runner_id.clone(),
+                            from_name,
+                            from_avatar_url,
+                            to_runner_id,
+                            likes,
+                            server_time: now,
+                        };
+                        let _ = room.tx.send(serde_json::to_string(&msg).unwrap());
+                    }
                     Err(_) => continue,
                 }
             }
@@ -1044,6 +1084,7 @@ fn create_room(st: &Arc<AppState>, title: String, distance_m: f64, capacity: u32
             auto_start_at_ms: None,
             rule_id: None,
             finish_countdown_cutoff_ms: None,
+            liked_at: HashMap::new(),
         },
     );
     drop(rooms);
@@ -1136,6 +1177,7 @@ mod tests {
                 pr5k: None,
                 target_pace: None,
                 vo2_max: None,
+                likes: 0,
             })
         });
         Room {
@@ -1150,6 +1192,7 @@ mod tests {
             auto_start_at_ms: None,
             rule_id: None,
             finish_countdown_cutoff_ms: None,
+            liked_at: HashMap::new(),
         }
     }
 

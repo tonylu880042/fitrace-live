@@ -57,6 +57,9 @@ pub struct RankEntry {
     /// 落後前一名的時間，演算方式同上。
     pub gap_to_ahead_ms: Option<i64>,
     pub lane: Option<u32>,
+    /// 這場比賽中收到的讚數
+    #[serde(default)]
+    pub likes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +77,9 @@ pub enum ClientMsg {
     Ping { client_send_time: i64 },
     #[serde(rename = "TELEMETRY")]
     Telemetry(Telemetry),
+    /// 給同場的另一位選手按讚；送出者身分由連線的 Token 決定
+    #[serde(rename = "LIKE", rename_all = "camelCase")]
+    Like { to_runner_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +101,18 @@ pub enum ServerMsg {
     RaceClosed { room_id: String, closed_at_server_time: i64, reason: String },
     #[serde(rename = "RACE_CANCELLED", rename_all = "camelCase")]
     RaceCancelled { room_id: String },
+    /// 有人被按讚。廣播給全房：被讚的人顯示通知，其他人與大螢幕更新讚數
+    #[serde(rename = "LIKE", rename_all = "camelCase")]
+    Like {
+        room_id: String,
+        from_runner_id: String,
+        from_name: String,
+        from_avatar_url: Option<String>,
+        to_runner_id: String,
+        /// 被讚者累計的讚數
+        likes: u32,
+        server_time: i64,
+    },
     #[serde(rename = "RUNNER_JOINED", rename_all = "camelCase")]
     RunnerJoined {
         room_id: String,
@@ -136,6 +154,9 @@ pub struct RunnerState {
     pub pr5k: Option<String>,
     pub target_pace: Option<String>,
     pub vo2_max: Option<f32>,
+    /// 這場比賽中收到的讚數（舊快照沒有這個欄位，預設 0）
+    #[serde(default)]
+    pub likes: u32,
 }
 
 impl RunnerState {
@@ -170,6 +191,18 @@ pub fn vet_telemetry(mut t: Telemetry, start_at_ms: Option<i64>, now_ms: i64) ->
     };
     let finish_ok = t.finish_time_ms.is_none_or(|f| (start_at..=now_ms + CLOCK_SLACK_MS).contains(&f));
     (t.current_distance >= 0.0 && finish_ok).then_some(t)
+}
+
+/// 同一人對同一人兩次按讚的最短間隔。選手端等 5 秒，這裡少 1 秒當時鐘誤差的餘裕，
+/// 免得選手端估的伺服器時間稍快就被擋掉。
+pub const LIKE_COOLDOWN_MS: i64 = 4000;
+
+/// 按讚是否成立：起跑後才開放（含賽後成績畫面）、不能讚自己、對同一人不能連發。
+/// [last_like_ms] 是這位送出者上次讚這位對象的時間（沒讚過就 None）。
+pub fn like_allowed(from: &str, to: &str, start_at_ms: Option<i64>, last_like_ms: Option<i64>, now_ms: i64) -> bool {
+    from != to
+        && start_at_ms.is_some_and(|s| s <= now_ms)
+        && last_like_ms.is_none_or(|t| now_ms - t >= LIKE_COOLDOWN_MS)
 }
 
 /// 首位選手完賽後，其餘選手的衝刺關門時間（§9.1）。
@@ -310,6 +343,7 @@ pub fn rank(runners: &[RunnerState], race_distance_m: f64, closed: bool) -> Vec<
             },
             finish_time_ms: r.finish_time_ms,
             lane: r.lane,
+            likes: r.likes,
         })
         .collect()
 }
@@ -385,6 +419,7 @@ mod tests {
             pr5k: None,
             target_pace: None,
             vo2_max: None,
+            likes: 0,
         }
     }
 
@@ -448,6 +483,34 @@ mod tests {
         assert!(!vet(Some(start - 1))); // 起跑前就完賽
         assert!(!vet(Some(now + CLOCK_SLACK_MS + 1))); // 未來的成績
         assert!(vet_telemetry(telemetry(-1.0, None), Some(start), now).is_none());
+    }
+
+    #[test]
+    fn likes_open_at_the_gun_and_are_rate_limited() {
+        let (start, now) = (10_000, 60_000);
+        assert!(like_allowed("A", "B", Some(start), None, now));
+        assert!(!like_allowed("A", "A", Some(start), None, now)); // 不能讚自己
+        assert!(!like_allowed("A", "B", None, None, now)); // 還沒發令
+        assert!(!like_allowed("A", "B", Some(now + 3_000), None, now)); // 倒數中
+        assert!(!like_allowed("A", "B", Some(start), Some(now - 999), now)); // 連點
+        assert!(like_allowed("A", "B", Some(start), Some(now - LIKE_COOLDOWN_MS), now));
+    }
+
+    #[test]
+    fn like_messages_follow_the_wire_format() {
+        let msg: ClientMsg = serde_json::from_str(r#"{"type":"LIKE","toRunnerId":"B"}"#).unwrap();
+        assert!(matches!(msg, ClientMsg::Like { to_runner_id } if to_runner_id == "B"));
+        let out = serde_json::to_string(&ServerMsg::Like {
+            room_id: "R0001".into(),
+            from_runner_id: "A".into(),
+            from_name: "Speedy Alex".into(),
+            from_avatar_url: None,
+            to_runner_id: "B".into(),
+            likes: 3,
+            server_time: 1,
+        })
+        .unwrap();
+        assert!(out.contains(r#""type":"LIKE""#) && out.contains(r#""fromName":"Speedy Alex""#) && out.contains(r#""likes":3"#));
     }
 
     #[test]
