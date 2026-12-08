@@ -17,3 +17,5 @@ tokio-tungstenite = "0.30.0"
 # 否則持鎖時 panic 會讓鎖中毒，程序活著但所有請求都失敗。
 [profile.release]
 panic = "abort"
+# 交付給客戶的執行檔不帶除錯符號
+strip = true

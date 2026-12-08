@@ -5,7 +5,7 @@ use axum::{
         Path, Query, State,
     },
     http::StatusCode,
-    response::{Html, Response},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -269,8 +269,8 @@ async fn main() {
         key
     });
 
-    let db_path = std::env::var("FITRACE_DB")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/fitrace.db").to_string());
+    // 預設放在工作目錄（run.sh 會先 cd 到 server/）；交付後在哪個資料夾啟動就存在哪
+    let db_path = std::env::var("FITRACE_DB").unwrap_or_else(|_| "fitrace.db".to_string());
     let db = open_db(&db_path).expect("無法開啟資料庫");
     let snap = load_snapshot(&db);
     let restored: Vec<String> = snap.rooms.keys().cloned().collect();
@@ -316,23 +316,29 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
+/// 讀網頁：Debug 版執行期讀檔（改 HTML 不用重新編譯），Release 版編進執行檔，
+/// 交付時只要一個檔、也不會把本機路徑帶進去。
+macro_rules! web_page {
+    ($file:literal) => {{
+        #[cfg(debug_assertions)]
+        let page = tokio::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../web/", $file))
+            .await
+            .map(Html)
+            .map_err(|_| StatusCode::NOT_FOUND);
+        #[cfg(not(debug_assertions))]
+        let page: Result<Html<&'static str>, StatusCode> = Ok(Html(include_str!(concat!("../../web/", $file))));
+        page
+    }};
+}
+
 /// 由伺服器直接供應大螢幕頁面，省掉第二個靜態伺服器與 CORS；Phase 4 上雲後改由 CDN 託管。
-async fn display() -> Result<Html<String>, StatusCode> {
-    // 路徑在編譯期固定（不受 cwd 影響），內容在執行期讀取（改 HTML 不用重新編譯）
-    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/display.html");
-    tokio::fs::read_to_string(PATH)
-        .await
-        .map(Html)
-        .map_err(|_| StatusCode::NOT_FOUND)
+async fn display() -> impl IntoResponse {
+    web_page!("display.html")
 }
 
 /// 供應管理頁面。
-async fn admin_page() -> Result<Html<String>, StatusCode> {
-    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/admin.html");
-    tokio::fs::read_to_string(PATH)
-        .await
-        .map(Html)
-        .map_err(|_| StatusCode::NOT_FOUND)
+async fn admin_page() -> impl IntoResponse {
+    web_page!("admin.html")
 }
 
 #[derive(Deserialize)]

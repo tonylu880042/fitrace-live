@@ -263,10 +263,11 @@ Stitch 生成稿中有四個欄位是硬體量不到或憑空生成的，已替�
 > FITRACE_ADMIN_KEY=devkey ./run.sh                       # release 版，當掉自動重啟（不設金鑰則啟動時隨機產生並印出）
 > FITRACE_ADMIN_KEY=devkey cargo run --bin fitrace_live   # 開發用
 > ```
-> - 環境變數：`FITRACE_PORT`（預設 8080）、`FITRACE_DB`（預設 `server/fitrace.db`）
+> - 環境變數：`FITRACE_PORT`（預設 8080）、`FITRACE_DB`（預設工作目錄下的 `fitrace.db`；`run.sh` 會先 cd 到 `server/`）
 > - 雲端控制台：`http://127.0.0.1:8080/admin`（輸入管理金鑰），在此設定自動規則、必要時手動建立比賽與發令（§9）
 > - 大螢幕：`http://127.0.0.1:8080/display` 自動跟隨場上的比賽；加 `?room=R0001` 則釘住單一房間（§9.5）
 > - 假選手（房間須先由控制台建立）：`cargo run --bin mock_runner -- R0001 R1 "Alex" 240 TW`
+> - **交付給客戶（不給原始碼）**：`server/dist.sh` 產出 `dist/fitrace_live` 單一執行檔（網頁已編進去、去除符號與本機路徑），在哪個資料夾啟動資料庫就存在哪；App 用 `./gradlew :app:assembleRelease`（R8 混淆）產出已簽章的 `app-release.apk`；簽章讀 `android/keystore.properties` 與 `android/release.jks`（不進版控，務必另外備份，遺失就無法發布更新版）。網頁的 HTML/JS 本質上會被瀏覽器下載，無法隱藏。
 - **AWS Global Accelerator**：Anycast IP 入口，全球流量經由 AWS 專屬骨幹網傳輸，大幅降低抖動與跨國丟包。
 - **Network Load Balancer (NLB)**：4 層負載均衡，高效維持 TCP/WebSocket 長連線。
 - **AWS ECS Fargate (ARM64 / Graviton)**：

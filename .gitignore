@@ -16,3 +16,11 @@ server/target/
 # 伺服器資料（成績與狀態快照）
 server/fitrace.db*
 server/fitrace.log
+
+# 交付給客戶的建置輸出
+server/target-dist/
+dist/
+
+# 正式簽章金鑰與密碼（另外備份，不進版控）
+android/release.jks
+android/keystore.properties
