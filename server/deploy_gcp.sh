@@ -18,7 +18,7 @@ trap 'rm -f "$TMP_TAR"' EXIT
 
 echo ">>> Packaging server/ and web/ from ${REPO_ROOT}..."
 tar -czf "$TMP_TAR" -C "$REPO_ROOT" \
-  --exclude='server/target' \
+  --exclude='server/target*' \
   --exclude='server/*.db*' \
   server web
 

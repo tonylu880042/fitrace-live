@@ -24,7 +24,7 @@
 | 項目 | 設定值 |
 | --- | --- |
 | **GCP 專案 ID** | `fitrace-live-tw`（名稱：`FitRace Live`） |
-| **帳單帳戶** | `014051-BEE0B9-655A84`（`Firebase Payment`，綁定 Google Developer Program 每月 GCP Credits） |
+| **帳單帳戶** | 綁定 Google Developer Program 每月 GCP Credits 的帳單帳戶（ID 不寫入公開儲存庫，請至 GCP Console → Billing 查詢） |
 | **區域 / 可用區** | `asia-east1-b`（台灣彰化） |
 | **VM 名稱** | `fitrace-live-vm` |
 | **機器規格** | `e2-small`（2 vCPU / 2 GB RAM）+ 本機 2 GB Swap（`/swapfile`） |
@@ -41,7 +41,7 @@
 | 路徑 / 服務 | 職責 |
 | --- | --- |
 | `/opt/fitrace-live/server/` | Rust 原始碼與編譯產物（`target/release/fitrace_live`） |
-| `/opt/fitrace-live/web/` | `display.html`、`admin.html`（由 `fitrace_live` 執行期讀取，改 HTML 免重編） |
+| `/opt/fitrace-live/web/` | `display.html`、`admin.html`（release 版於編譯時以 `include_str!` 編進執行檔；改 HTML 必須重新編譯並重啟） |
 | `/var/lib/fitrace-live/fitrace.db` | SQLite WAL 持久化資料庫（房間快照與歷史成績） |
 | `/etc/fitrace-live.env` | 環境變數（`FITRACE_PORT=8080`、`FITRACE_DB`、`FITRACE_ADMIN_KEY`，`chmod 600`） |
 | `/etc/systemd/system/fitrace-live.service` | systemd 常駐服務（`Restart=always`、`LimitNOFILE=65536`） |
@@ -59,7 +59,9 @@
 
 腳本會自動打包 `server/` 與 `web/`、透過 `gcloud compute scp` 上傳到 `fitrace-live-vm`、執行 `server/setup_vm.sh` 重新編譯與重啟服務，最後驗證 `https://<DOMAIN>/rooms` 回應。
 
-> 若只修改 `web/display.html` 或 `web/admin.html`，也可直接 `scp` 覆蓋 `/opt/fitrace-live/web/`，不需重新編譯 Rust。
+> 只修改 `web/display.html` 或 `web/admin.html` 也必須重跑此腳本：release 版的網頁是編譯時編進執行檔的，直接 `scp` 覆蓋 `/opt/fitrace-live/web/` 不會生效。
+>
+> 腳本打包的是**本機工作目錄**（含未 commit 的修改），不是某個 commit。部署前請先 commit，才能對得上線上跑的是哪一版。
 
 ---
 
